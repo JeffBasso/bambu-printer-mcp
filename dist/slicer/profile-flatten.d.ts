@@ -67,9 +67,9 @@ export interface FlattenOptions {
  */
 export declare function flattenForCli(opts: FlattenOptions): Promise<FlattenedProfiles>;
 /**
- * Given the SLICER_PATH (path to BambuStudio executable), walk up to the
- * Resources/profiles directory. Falls back to common platform paths.
- *
- * Override via BAMBU_PROFILES_ROOT env.
+ * Find the slicer's bundled `profiles` directory (the one containing `BBL/`)
+ * on macOS, Windows or Linux. Order: BAMBU_PROFILES_ROOT env, then a path
+ * derived from SLICER_PATH, then standard installs. Throws with the list of
+ * paths tried when nothing is found.
  */
 export declare function detectProfilesRoot(slicerPath?: string): string;

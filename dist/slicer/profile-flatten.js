@@ -24,6 +24,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import crypto from "node:crypto";
+import { resolveProfilesRoot, profilesRootCandidates } from "./profile-paths.js";
 /* -------------------------------------------------------------------------- */
 /* Indexing                                                                    */
 /* -------------------------------------------------------------------------- */
@@ -426,21 +427,16 @@ async function writeTemp(tempDir, kind, leafName, data) {
 /* Profile root detection                                                      */
 /* -------------------------------------------------------------------------- */
 /**
- * Given the SLICER_PATH (path to BambuStudio executable), walk up to the
- * Resources/profiles directory. Falls back to common platform paths.
- *
- * Override via BAMBU_PROFILES_ROOT env.
+ * Find the slicer's bundled `profiles` directory (the one containing `BBL/`)
+ * on macOS, Windows or Linux. Order: BAMBU_PROFILES_ROOT env, then a path
+ * derived from SLICER_PATH, then standard installs. Throws with the list of
+ * paths tried when nothing is found.
  */
 export function detectProfilesRoot(slicerPath) {
-    if (process.env["BAMBU_PROFILES_ROOT"]) {
-        return process.env["BAMBU_PROFILES_ROOT"];
-    }
-    if (slicerPath) {
-        // macOS: /Applications/BambuStudio.app/Contents/MacOS/BambuStudio
-        //  -> /Applications/BambuStudio.app/Contents/Resources/profiles
-        const macGuess = path.resolve(path.dirname(slicerPath), "..", "Resources", "profiles");
-        return macGuess;
-    }
-    // Default macOS install.
-    return "/Applications/BambuStudio.app/Contents/Resources/profiles";
+    const found = resolveProfilesRoot({ slicerPath });
+    if (found)
+        return found;
+    const tried = profilesRootCandidates({ slicerPath });
+    throw new Error(`Could not find the slicer's profiles folder (expected a "BBL" subfolder). Tried:\n  ${tried.join("\n  ")}\n` +
+        `Set BAMBU_PROFILES_ROOT to the folder that contains BBL (on Windows usually C:\\Program Files\\Bambu Studio\\resources\\profiles).`);
 }

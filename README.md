@@ -131,7 +131,7 @@ This fork adds a substantial set of printer control tools beyond the upstream `m
 
 - Node.js 18 or higher
 - npm
-- **BambuStudio** *(optional -- only needed for slicing)* -- [download from bambulab.com](https://bambulab.com/en/download/studio). Required by `slice_stl` and `print_3mf` auto-slice (when a 3MF has no embedded gcode). Not needed if you only print pre-sliced 3MF files. Default path: `/Applications/BambuStudio.app/Contents/MacOS/BambuStudio` (macOS); set `SLICER_PATH` if installed elsewhere.
+- **BambuStudio** *(optional -- only needed for slicing)* -- [download from bambulab.com](https://bambulab.com/en/download/studio). Required by `slice_stl` and `print_3mf` auto-slice (when a 3MF has no embedded gcode). Not needed if you only print pre-sliced 3MF files. Default path is detected per OS: `C:\Program Files\Bambu Studio\bambu-studio.exe` (Windows), `/Applications/BambuStudio.app/Contents/MacOS/BambuStudio` (macOS), `/usr/bin/bambu-studio` or `/opt/bambu-studio/bin/bambu-studio` (Linux). Set `SLICER_PATH` if installed elsewhere.
 
 ### Run without installing (npx)
 
@@ -219,7 +219,7 @@ BLENDER_MCP_BRIDGE_COMMAND=       # Shell command to invoke your Blender MCP bri
 | `BED_TYPE` | `textured_plate` | No | Bed plate type: `textured_plate`, `cool_plate`, `engineering_plate`, `hot_plate`, `supertack_plate` |
 | `NOZZLE_DIAMETER` | `0.4` | No | Nozzle diameter in mm. Used to select the correct BambuStudio machine preset. |
 | `SLICER_TYPE` | `bambustudio` | No | Slicer to use for slicing operations |
-| `SLICER_PATH` | BambuStudio macOS path | No | Full path to the slicer executable. Alias: `BAMBU_STUDIO_PATH` |
+| `SLICER_PATH` | detected per OS | No | Full path to the slicer executable. Alias: `BAMBU_STUDIO_PATH` |
 | `SLICER_PROFILE` | | No | Path to a slicer profile or config file |
 | `TEMP_DIR` | `./temp` | No | Directory for intermediate files |
 | `MCP_TRANSPORT` | `stdio` | No | Transport mode: `stdio` or `streamable-http` |
@@ -231,7 +231,7 @@ BLENDER_MCP_BRIDGE_COMMAND=       # Shell command to invoke your Blender MCP bri
 | `MCP_HTTP_ALLOWED_ORIGINS` | | No | Comma-separated list of allowed CORS origins |
 | `BLENDER_MCP_BRIDGE_COMMAND` | | No | Command to invoke Blender MCP bridge |
 | `BAMBU_CLI_FLATTEN` | `false` | No | When `true`, the MCP flattens BBL profile inheritance before invoking the BambuStudio CLI. Workaround for upstream issues [#9636](https://github.com/bambulab/BambuStudio/issues/9636) / [#9968](https://github.com/bambulab/BambuStudio/issues/9968). BBL printers only. Single-color smoke verified on H2S/H2D/X1C/P1S; H2D two-color CLI slicing remains blocked by [#10408](https://github.com/bambulab/BambuStudio/issues/10408). See [docs/SLICING.md](./docs/SLICING.md). |
-| `BAMBU_PROFILES_ROOT` | derived from `SLICER_PATH` | No | Override path to the BambuStudio `Resources/profiles` directory used by the CLI flattener. Useful for non-standard installs or dev environments. |
+| `BAMBU_PROFILES_ROOT` | derived from `SLICER_PATH`, then standard installs | No | The slicer's bundled `profiles` folder (the one containing `BBL`), or the `BBL` folder itself. Used for printer/process/filament presets and the CLI flattener. Usually not needed: it's found next to `SLICER_PATH`. Windows: `C:\Program Files\Bambu Studio\resources\profiles`; macOS: `/Applications/BambuStudio.app/Contents/Resources/profiles`; Linux: `<install>/resources/profiles`. |
 
 SuperTack can be passed for pre-sliced print jobs, but BambuStudio CLI slicing currently fails fast for `supertack_plate` because the accepted CLI bed identifier is not verified. Use a pre-sliced 3MF for SuperTack until this is confirmed.
 
@@ -272,6 +272,32 @@ Where this config lives depends on your client:
 | Codex CLI | MCP config per Codex docs |
 
 Restart your client after editing the config.
+
+#### Windows example (Claude Desktop)
+
+Claude Desktop starts MCP servers from `C:\Windows\System32`, so change to your user folder first and give a writable `TEMP_DIR`:
+
+```json
+"bambu-printer": {
+  "command": "cmd",
+  "args": ["/c", "cd /d %USERPROFILE% && npx -y github:JeffBasso/bambu-printer-mcp"],
+  "env": {
+    "PRINTER_HOST": "192.168.1.50",
+    "BAMBU_SERIAL": "YOUR_SERIAL",
+    "BAMBU_TOKEN": "YOUR_ACCESS_CODE",
+    "BAMBU_MODEL": "h2c",
+    "SLICER_TYPE": "bambustudio",
+    "SLICER_PATH": "C:\\Program Files\\Bambu Studio\\bambu-studio.exe",
+    "TEMP_DIR": "C:\\Users\\you\\AppData\\Local\\Temp\\bambu-mcp"
+  }
+}
+```
+
+Profiles are found automatically under `C:\Program Files\Bambu Studio\resources\profiles`. Set `BAMBU_PROFILES_ROOT` only for a non-standard install.
+
+#### Review before printing
+
+`slice_stl` with `output_dir` set to a folder you can open (for example your prints folder) writes the sliced `.3mf` there. `open_in_slicer` then opens it in Bambu Studio on the same computer, so you can check the Preview tab before calling `print_3mf`.
 
 ### Recommended: use with codemode-mcp
 

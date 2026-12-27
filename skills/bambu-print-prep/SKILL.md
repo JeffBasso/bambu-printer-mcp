@@ -38,14 +38,21 @@ A checklist for every print sent through the `bambu-printer` MCP tools. Work thr
 - If that AMS unit is drying, say so. Drying and printing from the same unit can conflict.
 - `camera_snapshot`: the bed is clear and the plate is seated. Look at the picture; don't assume.
 - The slicer and upload tools read files on the person's PC, so the project must be in a folder connected to the session.
+- If slicing fails, read the error: it names the exit code, `result.json` message and the profile folders searched. A missing profiles folder means `SLICER_PATH` is wrong or `BAMBU_PROFILES_ROOT` needs setting.
 
-## 7. Start, only with a go-ahead
-- The person must have said to print this plate. A go-ahead covers the plates they named, not the whole project.
+## 7. Preview, then wait for "go" (default for every print)
+- Slice with `output_dir` set to the person's prints folder (a folder connected to the session, for example `C:\Users\<you>\Prints`) and a clear `output_name` such as `<project> plate 1 sliced.3mf`.
+- Call `open_in_slicer` with that file. Bambu Studio opens on their computer; tell them to switch to the Preview tab to check layers, supports, print time and filament.
+- Also give a clickable link to the file (`computer://` with the Windows path, spaces as `%20`), after confirming the file exists.
+- Report the time and filament estimate and the pre-flight results, then STOP. Do not call `print_3mf` until the person says go for this plate.
+
+## 8. Start, only with a go-ahead
+- The person must have said to print this plate after seeing the preview. A go-ahead covers the plates they named, not the whole project.
 - Upload and start the named plate (`print_3mf` with the plate number and AMS mapping).
 - Confirm with `get_printer_status` that the state is printing, then report the plate, the estimated time and the filament use.
 - Take a `camera_snapshot` once the first layer is down and share it.
 
-## 8. After each plate
+## 9. After each plate
 - Ask how the part fits before the next plate goes, especially for test or dry-run prints.
 - Record any change (orientation, tolerance, supports) so the next run of the same plate starts from the fix.
 

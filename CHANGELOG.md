@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Fixed
+- **Slicing and profile lookup work on Windows and Linux, not just macOS.** Profile folders were hard-coded to `/Applications/BambuStudio.app/...`, so on Windows the CLI got no printer/process/filament presets and quit silently, and `get_printer_filaments` reported every tray as `unresolved`. A new `src/slicer/profile-paths.ts` resolves the `profiles` folder from `BAMBU_PROFILES_ROOT`, then from `SLICER_PATH` (`resources\profiles` next to `bambu-studio.exe`, `Contents/Resources/profiles` in a macOS `.app`, `<prefix>/resources/profiles` on Linux), then from standard installs per OS (Program Files, `/Applications`, `/opt`, `/usr/share`, `~/.local/share`, Flatpak), Orca first when `SLICER_TYPE=orcaslicer`. The default slicer path is also chosen per OS.
+- **Slicer failures are loud.** A failed slice now reports the exit code, Bambu Studio's `result.json` return code and message, the profile folders searched, the last lines of stderr/stdout and the exact command. A stale output file or `result.json` is removed first, so a failed run can't look like success.
+- **stdout stays clean in stdio mode.** `console.log` output from slicing code went to stdout and could corrupt the MCP stream; all console output now goes to stderr.
+- `listJsonFiles` scans nested filament folders, and the filament-id index prefers `@base` profiles. Paths are joined with `path.join` throughout (3MF metadata extraction used `/`).
+
+### Added
+- **`open_in_slicer` tool.** Opens a 3MF in the Bambu Studio GUI on the computer running the server so the person can check the Preview tab (layers, supports, time, filament) before printing. Detached and shell-free: runs the exe directly on Windows and Linux, `open -a <app>` on macOS.
+- **`output_dir` / `output_name` on `slice_stl` and `slice_with_template`.** Write the sliced 3MF to a chosen folder, such as the person's prints folder, instead of the server temp dir.
+- **`skills/bambu-print-prep`** now makes preview-then-go the default: slice to the prints folder, `open_in_slicer`, share a link, and wait for an explicit go before `print_3mf`.
+- Tests for Windows, macOS and Linux path resolution, slicer failure messages and `open_in_slicer` spawn plans (mocked `child_process`).
+
 ## [1.1.1] – 2026-04-29
 
 ### Fixed

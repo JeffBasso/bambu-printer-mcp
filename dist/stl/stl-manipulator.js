@@ -9,12 +9,9 @@ import { EventEmitter } from 'events';
 import * as crypto from 'crypto';
 import { execFile } from 'child_process';
 import { flattenForCli, detectProfilesRoot } from '../slicer/profile-flatten.js';
+import { findVendorRoots, profilesRootCandidates } from '../slicer/profile-paths.js';
 const readFileAsync = promisify(fs.readFile);
 const writeFileAsync = promisify(fs.writeFile);
-const BAMBU_PROFILE_ROOTS = [
-    '/Applications/BambuStudio.app/Contents/Resources/profiles/BBL',
-    '/Applications/OrcaSlicer.app/Contents/Resources/profiles/BBL',
-];
 const BAMBU_CLI_BED_TYPES = {
     textured_plate: 'Textured PEI Plate',
     cool_plate: 'Cool Plate',
@@ -38,16 +35,39 @@ export class STLManipulator extends EventEmitter {
         return crypto.randomUUID();
     }
     getAvailableProfileRoots() {
-        return BAMBU_PROFILE_ROOTS.filter((root) => fs.existsSync(root));
+        return findVendorRoots();
+    }
+    /** Human-readable list of profile folders searched, for error messages. */
+    describeProfileSearch() {
+        return profilesRootCandidates().map((r) => path.join(r, 'BBL')).join('; ');
     }
     findProfileFile(category, profileName) {
         if (!profileName) {
             return undefined;
         }
-        for (const root of this.getAvailableProfileRoots()) {
+        const roots = this.getAvailableProfileRoots();
+        for (const root of roots) {
             const candidate = path.join(root, category, `${profileName}.json`);
             if (fs.existsSync(candidate)) {
                 return candidate;
+            }
+        }
+        // Some installs nest profiles one folder deeper (e.g. filament/<brand>/).
+        for (const root of roots) {
+            const dir = path.join(root, category);
+            let subdirs = [];
+            try {
+                subdirs = fs.readdirSync(dir, { withFileTypes: true });
+            }
+            catch {
+                continue;
+            }
+            for (const sub of subdirs) {
+                if (!sub.isDirectory())
+                    continue;
+                const candidate = path.join(dir, sub.name, `${profileName}.json`);
+                if (fs.existsSync(candidate))
+                    return candidate;
             }
         }
         return undefined;
@@ -1001,6 +1021,39 @@ export class STLManipulator extends EventEmitter {
             this.activeOperations.delete(operationId);
         }
     }
+    /** Parse Bambu Studio / Orca's result.json from the output dir, if present. */
+    readSlicerResult(outputDir) {
+        const resultPath = path.join(outputDir, 'result.json');
+        try {
+            if (!fs.existsSync(resultPath))
+                return null;
+            return JSON.parse(fs.readFileSync(resultPath, 'utf8'));
+        }
+        catch {
+            return null;
+        }
+    }
+    /** Build a loud, specific slicer failure message. */
+    describeSlicerFailure(info) {
+        const tail = (text) => text.trim().split(/\r?\n/).slice(-15).join('\n');
+        const result = this.readSlicerResult(info.outputDir);
+        const parts = [info.reason + '.'];
+        if (info.exitCode !== null && info.exitCode !== undefined)
+            parts.push(`Exit code: ${info.exitCode}.`);
+        if (result) {
+            const msg = result.error_string || result.message || result.error || '';
+            parts.push(`result.json: return_code=${result.return_code ?? '?'}${msg ? `, "${msg}"` : ''}.`);
+        }
+        if (info.profileWarning)
+            parts.push(info.profileWarning);
+        parts.push(`Profile folders searched: ${this.describeProfileSearch()}.`);
+        if (info.stderr.trim())
+            parts.push(`Slicer stderr (last lines):\n${tail(info.stderr)}`);
+        if (info.stdout.trim())
+            parts.push(`Slicer stdout (last lines):\n${tail(info.stdout)}`);
+        parts.push(`Command: "${info.slicerPath}" ${info.args.map((a) => (/\s/.test(a) ? `"${a}"` : a)).join(' ')}`);
+        return parts.join('\n');
+    }
     /**
      * Slice an STL or 3MF file using the specified slicer
      * @param stlFilePath Path to the input STL or 3MF file
@@ -1025,6 +1078,8 @@ export class STLManipulator extends EventEmitter {
         const outputFileName = path.basename(stlFilePath, '.stl') + '.gcode';
         let outputFilePath = path.join(this.tempDir, outputFileName);
         let args = [];
+        let slicerOutputDir = this.tempDir;
+        let profileWarning = '';
         try {
             if (progressCallback)
                 progressCallback(0, `Starting slicing with ${slicerType}...`);
@@ -1062,8 +1117,29 @@ export class STLManipulator extends EventEmitter {
                     {
                         const is3mf = stlFilePath.toLowerCase().endsWith('.3mf');
                         const outputBase = path.basename(stlFilePath, is3mf ? '.3mf' : '.stl');
-                        const bambuOutputPath = path.join(this.tempDir, outputBase + '_sliced.3mf');
+                        const targetDir = bambuOptions?.outputDir ? path.resolve(bambuOptions.outputDir) : this.tempDir;
+                        if (!fs.existsSync(targetDir))
+                            fs.mkdirSync(targetDir, { recursive: true });
+                        let targetName = bambuOptions?.outputName || outputBase + '_sliced.3mf';
+                        if (!targetName.toLowerCase().endsWith('.3mf'))
+                            targetName += '.3mf';
+                        const bambuOutputPath = path.join(targetDir, targetName);
                         const outputDir = path.dirname(bambuOutputPath);
+                        slicerOutputDir = outputDir;
+                        // Remove a stale result so a failed run can't look like success.
+                        for (const stale of [bambuOutputPath, path.join(outputDir, 'result.json')]) {
+                            try {
+                                if (fs.existsSync(stale))
+                                    fs.unlinkSync(stale);
+                            }
+                            catch { /* ignore */ }
+                        }
+                        if (this.getAvailableProfileRoots().length === 0) {
+                            profileWarning = `No slicer profiles folder found (searched: ${this.describeProfileSearch()}). Set BAMBU_PROFILES_ROOT or SLICER_PATH.`;
+                        }
+                        else if (printerPreset && !this.findProfileFile('machine', printerPreset)) {
+                            profileWarning = `Printer profile "${printerPreset}" not found under ${this.getAvailableProfileRoots().join('; ')}.`;
+                        }
                         const rawBundle = this.resolveBambuLikeSettingsBundle(outputBase, slicerType, slicerProfile, printerPreset, bambuOptions);
                         // Opt-in flatten step: walks the BBL `inherits` chain so the
                         // CLI accepts what we hand it. See maybeFlattenBundle docstring.
@@ -1129,18 +1205,33 @@ export class STLManipulator extends EventEmitter {
                 progressCallback(20, `Executing slicer: ${slicerPath} ${args.join(' ')}`);
             console.log(`Executing: ${slicerPath} ${args.join(' ')}`);
             // Execute the slicer
+            let slicerStdout = '';
+            let slicerStderr = '';
+            let slicerExitCode = null;
             await new Promise((resolve, reject) => {
-                const process = execFile(slicerPath, args, (error, stdout, stderr) => {
+                // execFile with an args array: no shell, so paths with spaces
+                // (C:\Program Files\...) are passed through intact on every OS.
+                const process = execFile(slicerPath, args, { maxBuffer: 64 * 1024 * 1024, windowsHide: true }, (error, stdout, stderr) => {
+                    slicerStdout = String(stdout ?? '');
+                    slicerStderr = String(stderr ?? '');
+                    slicerExitCode = error?.code ?? 0;
                     if (error) {
                         console.error(`Slicer Error: ${error.message}`);
-                        console.error(`Slicer Stderr: ${stderr}`);
-                        reject(new Error(`Slicer failed: ${error.message}. Stderr: ${stderr}`));
+                        console.error(`Slicer Stderr: ${slicerStderr}`);
+                        reject(new Error(this.describeSlicerFailure({
+                            reason: `Slicer exited with an error: ${error.message}`,
+                            exitCode: slicerExitCode,
+                            stdout: slicerStdout,
+                            stderr: slicerStderr,
+                            outputDir: slicerOutputDir,
+                            slicerPath,
+                            args,
+                            profileWarning,
+                        })));
                     }
                     else {
-                        console.log(`Slicer Stdout: ${stdout}`);
-                        if (stderr) {
-                            console.warn(`Slicer Stderr: ${stderr}`); // Log stderr even on success
-                        }
+                        if (slicerStderr)
+                            console.error(`Slicer Stderr: ${slicerStderr}`);
                         resolve();
                     }
                 });
@@ -1169,7 +1260,29 @@ export class STLManipulator extends EventEmitter {
                 throw new Error("Slicing operation cancelled after process finished");
             }
             if (!fs.existsSync(outputFilePath)) {
-                throw new Error(`Slicer finished but output file not found: ${outputFilePath}`);
+                throw new Error(this.describeSlicerFailure({
+                    reason: `Slicer finished but produced no output file at ${outputFilePath}`,
+                    exitCode: slicerExitCode,
+                    stdout: slicerStdout,
+                    stderr: slicerStderr,
+                    outputDir: slicerOutputDir,
+                    slicerPath,
+                    args,
+                    profileWarning,
+                }));
+            }
+            const slicerResult = this.readSlicerResult(slicerOutputDir);
+            if (slicerResult && typeof slicerResult.return_code === 'number' && slicerResult.return_code !== 0) {
+                throw new Error(this.describeSlicerFailure({
+                    reason: `Slicer reported failure in result.json`,
+                    exitCode: slicerExitCode,
+                    stdout: slicerStdout,
+                    stderr: slicerStderr,
+                    outputDir: slicerOutputDir,
+                    slicerPath,
+                    args,
+                    profileWarning,
+                }));
             }
             if (progressCallback)
                 progressCallback(100, "Slicing completed successfully");

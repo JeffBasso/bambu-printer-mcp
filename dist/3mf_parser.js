@@ -1,6 +1,7 @@
 import JSZip from 'jszip';
 import { parseStringPromise } from 'xml2js';
 import * as fs from 'fs/promises';
+import * as path from 'path';
 // Parses Bambu Studio's JSON config data
 function parseBambuJSONConfig(jsonData) {
     const config = {};
@@ -233,7 +234,7 @@ export async function extractBambuTemplateSettings(filePath, outputDir) {
         if (!file)
             continue;
         const content = await file.async('string');
-        const outputPath = `${outputDir}/${name.replace(/\//g, '_')}`;
+        const outputPath = path.join(outputDir, name.replace(/\//g, '_'));
         await fs.writeFile(outputPath, content, 'utf8');
         return outputPath;
     }

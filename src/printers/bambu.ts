@@ -1708,7 +1708,7 @@ export class BambuImplementation {
 
     const runOnce = (args: string[]) => new Promise<Buffer>((resolve, reject) => {
       let stderr = "";
-      const proc = spawn(bin, args, { stdio: ["ignore", "pipe", "pipe"] });
+      const proc = spawn(bin, args, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
       const killTimer = setTimeout(() => {
         try { proc.kill("SIGKILL"); } catch { /* ignore */ }
         reject(new Error(`camera_snapshot: ffmpeg timed out after ${timeoutMs}ms`));

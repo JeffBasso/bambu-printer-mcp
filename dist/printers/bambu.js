@@ -1371,7 +1371,7 @@ export class BambuImplementation {
         ];
         const runOnce = (args) => new Promise((resolve, reject) => {
             let stderr = "";
-            const proc = spawn(bin, args, { stdio: ["ignore", "pipe", "pipe"] });
+            const proc = spawn(bin, args, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
             const killTimer = setTimeout(() => {
                 try {
                     proc.kill("SIGKILL");

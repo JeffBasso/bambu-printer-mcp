@@ -12,6 +12,14 @@ import { randomUUID } from "node:crypto";
 import { STLManipulator } from "./stl/stl-manipulator.js";
 import { analyze3MFAmsRequirements, analyze3MFPlateObjects, analyzeCollarCharm3MF, extractBambuTemplateSettings, getCollarCharmRolePolicy, parse3MF } from './3mf_parser.js';
 import { BambuImplementation } from "./printers/bambu.js";
+import { findVendorRoots, defaultSlicerPath } from "./slicer/profile-paths.js";
+import { openInSlicer } from "./slicer/open-in-slicer.js";
+// MCP over stdio uses stdout for protocol messages. Anything printed there
+// (console.log from slicer/progress code) corrupts the stream, so route all
+// console output to stderr.
+console.log = (...args) => console.error(...args);
+console.info = (...args) => console.error(...args);
+console.debug = (...args) => console.error(...args);
 dotenv.config();
 const DEFAULT_HOST = process.env.BAMBU_PRINTER_HOST || process.env.PRINTER_HOST || "localhost";
 const DEFAULT_BAMBU_SERIAL = process.env.BAMBU_PRINTER_SERIAL || process.env.BAMBU_SERIAL || "";
@@ -42,7 +50,38 @@ const BAMBU_MODEL_PRESETS = {
     // "0.20mm Standard @BBL H2C", "Bambu PLA Basic @BBL H2C").
     h2c: (n) => `Bambu Lab H2C ${n} nozzle`,
 };
-const FILAMENT_PROFILE_DIR = "/Applications/BambuStudio.app/Contents/Resources/profiles/BBL/filament";
+/** JSON files under the given folders, descending up to `depth` levels. */
+function listJsonFiles(dirs, depth) {
+    const out = [];
+    const walk = (dir, level) => {
+        let entries;
+        try {
+            entries = fs.readdirSync(dir, { withFileTypes: true });
+        }
+        catch {
+            return;
+        }
+        for (const entry of entries) {
+            const full = path.join(dir, entry.name);
+            if (entry.isDirectory()) {
+                if (level < depth)
+                    walk(full, level + 1);
+            }
+            else if (entry.name.toLowerCase().endsWith(".json")) {
+                out.push(full);
+            }
+        }
+    };
+    for (const dir of dirs)
+        walk(dir, 0);
+    return out;
+}
+/** Filament profile folders (BBL/filament) for this OS, in priority order. */
+function getFilamentProfileDirs() {
+    return findVendorRoots({ slicerPath: DEFAULT_SLICER_PATH, slicerType: DEFAULT_SLICER_TYPE })
+        .map((root) => path.join(root, "filament"))
+        .filter((dir) => fs.existsSync(dir));
+}
 const FILAMENT_MODEL_CODES = {
     p1s: "P1S",
     p1p: "P1P",
@@ -59,22 +98,16 @@ let filamentProfileIndexCache = null;
 function buildFilamentProfileIndex() {
     const byName = new Map();
     const baseNameByFilamentId = new Map();
-    if (!fs.existsSync(FILAMENT_PROFILE_DIR)) {
-        return { byName, baseNameByFilamentId };
-    }
-    for (const entry of fs.readdirSync(FILAMENT_PROFILE_DIR)) {
-        if (!entry.endsWith(".json"))
-            continue;
-        const filePath = path.join(FILAMENT_PROFILE_DIR, entry);
+    for (const filePath of listJsonFiles(getFilamentProfileDirs(), 2)) {
         try {
             const raw = fs.readFileSync(filePath, "utf8");
             const parsed = JSON.parse(raw);
             const name = typeof parsed?.name === "string" ? parsed.name.trim() : "";
             const filamentId = typeof parsed?.filament_id === "string" ? parsed.filament_id.trim() : "";
-            if (name) {
+            if (name && !byName.has(name)) {
                 byName.set(name, filePath);
             }
-            if (name && filamentId) {
+            if (name && filamentId && (!baseNameByFilamentId.has(filamentId) || name.endsWith("@base"))) {
                 baseNameByFilamentId.set(filamentId, name);
             }
         }
@@ -376,11 +409,11 @@ function resolveBambuStudioCliBedType(argsBedType) {
 const DEFAULT_SLICER_TYPE = process.env.SLICER_TYPE || "bambustudio";
 const DEFAULT_SLICER_PATH = process.env.BAMBU_STUDIO_PATH ||
     process.env.SLICER_PATH ||
-    "/Applications/BambuStudio.app/Contents/MacOS/BambuStudio";
+    defaultSlicerPath();
 const DEFAULT_SLICER_PROFILE = process.env.BAMBU_SLICER_PROFILE || process.env.SLICER_PROFILE || "";
 const DEFAULT_TEMPLATE_3MF_PATH = process.env.BAMBU_TEMPLATE_3MF_PATH || "";
 const DEFAULT_TEMPLATE_DIR = process.env.BAMBU_TEMPLATE_DIR ||
-    path.join(process.env.HOME || process.cwd(), "Sync", "bambu", "templates");
+    path.join(os.homedir() || process.cwd(), "Sync", "bambu", "templates");
 function parseBooleanEnv(rawValue, fallback) {
     if (rawValue === undefined)
         return fallback;
@@ -1124,7 +1157,9 @@ class BambuPrinterMCPServer {
                                 rotate_y: { type: "number", description: "Y-axis rotation in degrees." },
                                 min_save: { type: "boolean", description: "Produce smaller output 3MF." },
                                 skip_modified_gcodes: { type: "boolean", description: "Ignore stale custom gcodes in the 3MF." },
-                                slice_plate: { type: "number", description: "Which plate index to slice. 0 = all plates." }
+                                slice_plate: { type: "number", description: "Which plate index to slice. 0 = all plates." },
+                                output_dir: { type: "string", description: "Folder to write the sliced 3MF to (default: the server temp folder). Use the person's prints folder so they can open it in Bambu Studio." },
+                                output_name: { type: "string", description: "File name for the sliced 3MF (default: <input>_sliced.3mf)." }
                             },
                             required: ["stl_path", "template_name", "bambu_model"]
                         }
@@ -1174,9 +1209,23 @@ class BambuPrinterMCPServer {
                                 rotate_y: { type: "number", description: "Rotate the model around the Y-axis by this many degrees before slicing. Useful for reorienting prints for better layer adhesion." },
                                 min_save: { type: "boolean", description: "Write a smaller output 3MF by omitting non-essential metadata. Reduces file size for faster FTP upload to the printer." },
                                 skip_modified_gcodes: { type: "boolean", description: "Strip custom start/end gcodes embedded in the 3MF. Recommended for downloaded 3MFs since custom gcodes from other users' profiles may be unsafe for your printer." },
-                                slice_plate: { type: "number", description: "Which plate index to slice. 0 = all plates (default). Use 1, 2, etc. to slice only a specific plate in multi-plate 3MF projects." }
+                                slice_plate: { type: "number", description: "Which plate index to slice. 0 = all plates (default). Use 1, 2, etc. to slice only a specific plate in multi-plate 3MF projects." },
+                                output_dir: { type: "string", description: "Folder to write the sliced 3MF to (default: the server temp folder). Use the person's prints folder so they can open it in Bambu Studio for review." },
+                                output_name: { type: "string", description: "File name for the sliced 3MF (default: <input>_sliced.3mf)." }
                             },
                             required: ["stl_path", "bambu_model"]
+                        }
+                    },
+                    {
+                        name: "open_in_slicer",
+                        description: "Open a 3MF (sliced or not) in the Bambu Studio GUI on the computer this server runs on, so the person can review the layers, supports, time and filament in the Preview tab before printing. Returns immediately; the window stays open independently. Use this after slicing and before print_3mf, and wait for the person's go-ahead.",
+                        inputSchema: {
+                            type: "object",
+                            properties: {
+                                file_path: { type: "string", description: "Absolute path of the 3MF (or STL) on this computer." },
+                                slicer_path: { type: "string", description: "Path to the Bambu Studio / OrcaSlicer executable (default: SLICER_PATH)." }
+                            },
+                            required: ["file_path"]
                         }
                     },
                     {
@@ -1877,6 +1926,10 @@ class BambuPrinterMCPServer {
                             sliceBambuOptions.skipModifiedGcodes = Boolean(args.skip_modified_gcodes);
                         if (args?.slice_plate !== undefined)
                             sliceBambuOptions.slicePlate = Number(args.slice_plate);
+                        if (args?.output_dir)
+                            sliceBambuOptions.outputDir = String(args.output_dir);
+                        if (args?.output_name)
+                            sliceBambuOptions.outputName = String(args.output_name);
                         const usePrinterFilaments = args?.use_printer_filaments !== undefined ? Boolean(args.use_printer_filaments) : true;
                         if (usePrinterFilaments &&
                             !explicitSlicerProfile &&
@@ -1894,6 +1947,24 @@ class BambuPrinterMCPServer {
                             }
                         }
                         result = await this.stlManipulator.sliceSTL(String(args.stl_path), slicerType, slicerPath, activeSlicerProfile, undefined, printerPreset, sliceBambuOptions);
+                        break;
+                    }
+                    case "open_in_slicer": {
+                        if (!args?.file_path) {
+                            throw new Error("Missing required parameter: file_path");
+                        }
+                        const opened = openInSlicer({
+                            filePath: String(args.file_path),
+                            slicerPath: String(args?.slicer_path || DEFAULT_SLICER_PATH),
+                        });
+                        result = {
+                            status: "opened",
+                            file: String(args.file_path),
+                            command: opened.command,
+                            args: opened.args,
+                            pid: opened.pid ?? null,
+                            note: "Bambu Studio is opening on this computer. Switch to the Preview tab to see layers, supports, print time and filament use.",
+                        };
                         break;
                     }
                     case "slice_stl": {
@@ -1944,6 +2015,10 @@ class BambuPrinterMCPServer {
                             sliceBambuOptions.skipModifiedGcodes = Boolean(args.skip_modified_gcodes);
                         if (args?.slice_plate !== undefined)
                             sliceBambuOptions.slicePlate = Number(args.slice_plate);
+                        if (args?.output_dir)
+                            sliceBambuOptions.outputDir = String(args.output_dir);
+                        if (args?.output_name)
+                            sliceBambuOptions.outputName = String(args.output_name);
                         const usePrinterFilaments = args?.use_printer_filaments !== undefined ? Boolean(args.use_printer_filaments) : true;
                         if (usePrinterFilaments &&
                             !explicitSlicerProfile &&

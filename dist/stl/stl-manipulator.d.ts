@@ -23,6 +23,8 @@ export type TransformationParams = {
     selectionBounds?: THREE.Box3;
 };
 export interface BambuSliceOptions {
+    outputDir?: string;
+    outputName?: string;
     uptodate?: boolean;
     repetitions?: number;
     orient?: boolean;
@@ -52,6 +54,8 @@ export declare class STLManipulator extends EventEmitter {
      */
     private generateOperationId;
     private getAvailableProfileRoots;
+    /** Human-readable list of profile folders searched, for error messages. */
+    private describeProfileSearch;
     private findProfileFile;
     private buildFilamentIdIndex;
     private readJsonFile;
@@ -147,6 +151,19 @@ export declare class STLManipulator extends EventEmitter {
      * @returns Path to the modified STL file
      */
     extendBase(stlFilePath: string, extensionInches: number, progressCallback?: ProgressCallback): Promise<string>;
+    /** Parse Bambu Studio / Orca's result.json from the output dir, if present. */
+    readSlicerResult(outputDir: string): any | null;
+    /** Build a loud, specific slicer failure message. */
+    describeSlicerFailure(info: {
+        reason: string;
+        exitCode: number | null;
+        stdout: string;
+        stderr: string;
+        outputDir: string;
+        slicerPath: string;
+        args: string[];
+        profileWarning?: string;
+    }): string;
     /**
      * Slice an STL or 3MF file using the specified slicer
      * @param stlFilePath Path to the input STL or 3MF file

@@ -304,7 +304,8 @@ test("mismatched nozzle_volume_type entries throw (hardware invariant)", async (
 });
 
 test("end-to-end against real BBL tree: H2S 0.4 nozzle flattens to a populated profile", async (t) => {
-  const profilesRoot = detectProfilesRoot();
+  let profilesRoot;
+  try { profilesRoot = detectProfilesRoot(); } catch { t.skip("BambuStudio profiles tree not present on this machine"); return; }
   // Skip if the BambuStudio install isn't present on this machine.
   try {
     await fs.access(path.join(profilesRoot, "BBL", "machine"));
@@ -344,7 +345,8 @@ test("end-to-end against real BBL tree: H2S 0.4 nozzle flattens to a populated p
 });
 
 test("end-to-end: H2D matches GUI-sliced ground-truth shape for nozzle_volume_type", async (t) => {
-  const profilesRoot = detectProfilesRoot();
+  let profilesRoot;
+  try { profilesRoot = detectProfilesRoot(); } catch { t.skip("BambuStudio profiles tree not present on this machine"); return; }
   try {
     await fs.access(path.join(profilesRoot, "BBL", "machine"));
   } catch {
@@ -392,7 +394,8 @@ test("end-to-end: H2D matches GUI-sliced ground-truth shape for nozzle_volume_ty
 });
 
 test("end-to-end against real BBL tree: H2C 0.4 nozzle flattens with native H2C profiles", async (t) => {
-  const profilesRoot = detectProfilesRoot();
+  let profilesRoot;
+  try { profilesRoot = detectProfilesRoot(); } catch { t.skip("BambuStudio profiles tree not present on this machine"); return; }
   try {
     await fs.access(path.join(profilesRoot, "BBL", "machine", "Bambu Lab H2C 0.4 nozzle.json"));
   } catch {
