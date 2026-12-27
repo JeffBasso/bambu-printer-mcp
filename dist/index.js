@@ -17,6 +17,7 @@ import { amsConnectedSide, sideToExtruder, isMultiExtruderModel, parseExtruder, 
 import { H2_BED, planPlacement, isNoObjectInsideError } from "./slicer/placement.js";
 import { parseNozzleInventory, parseNozzleVolumeType, checkNozzleChoice } from "./slicer/nozzles.js";
 import { openInSlicer } from "./slicer/open-in-slicer.js";
+import { checkSlicedFile } from "./slicer/gcode-check.js";
 // MCP over stdio uses stdout for protocol messages. Anything printed there
 // (console.log from slicer/progress code) corrupts the stream, so route all
 // console output to stderr.
@@ -761,6 +762,43 @@ class BambuPrinterMCPServer {
      * reach ourselves (Z rotation only, long side front to back first, clear of
      * the keep-out zone) and slicing again with --arrange 0.
      */
+    /**
+     * Refuse a slice whose G-code lacks Bambu's real start block, a filament
+     * load before the first layer, or the profile's first-layer temperature.
+     * Deletes the bad output so it can't be printed by mistake.
+     */
+    async verifySlicedOutput(result, model) {
+        if (process.env.BAMBU_SKIP_GCODE_CHECK === "true")
+            return;
+        const file = typeof result === "string" ? result : result?.sliced_file;
+        if (typeof file !== "string" || !/\.(gcode\.3mf|gcode|3mf)$/i.test(file) || !fs.existsSync(file))
+            return;
+        const check = await checkSlicedFile(file, model);
+        if (check.ok)
+            return;
+        try {
+            fs.unlinkSync(file);
+        }
+        catch { /* ignore */ }
+        throw new Error(`Slice rejected: the G-code is not safe to print, so the output was deleted.\n- ${check.problems.join("\n- ")}\n` +
+            `This usually means the printer's start G-code was lost while preparing profiles. Do not print an older copy of this file.`);
+    }
+    /** Block print_3mf on a pre-sliced file with generic or broken start G-code. */
+    async assertPrintableGcode(file, model) {
+        if (process.env.BAMBU_SKIP_GCODE_CHECK === "true")
+            return;
+        let check;
+        try {
+            check = await checkSlicedFile(file, model);
+        }
+        catch {
+            return; // not a readable sliced file; downstream will report
+        }
+        if (check.checkedPlates === 0 || check.ok)
+            return;
+        throw new Error(`Refusing to print ${path.basename(file)}: its G-code failed the safety check.\n- ${check.problems.join("\n- ")}\n` +
+            `Re-slice it (or slice it in Bambu Studio) and try again.`);
+    }
     async sliceWithH2Placement(args, sliceModel, options, notes, run) {
         const stlPath = String(args.stl_path);
         const eligible = isMultiExtruderModel(sliceModel) &&
@@ -2110,6 +2148,7 @@ class BambuPrinterMCPServer {
                         }
                         const sliceNotes = await this.applySliceExtras(args, sliceModel, nozzleDiam, sliceBambuOptions, liveExtruder, liveFilamentType, { host, serial: bambuSerial, token: bambuToken });
                         result = await this.sliceWithH2Placement(args, sliceModel, sliceBambuOptions, sliceNotes, (p, o) => this.stlManipulator.sliceSTL(p, slicerType, slicerPath, activeSlicerProfile, undefined, printerPreset, o));
+                        await this.verifySlicedOutput(result, sliceModel);
                         if (sliceNotes.length > 0)
                             result = { sliced_file: result, notes: sliceNotes };
                         break;
@@ -2207,6 +2246,7 @@ class BambuPrinterMCPServer {
                         const sliceNotes = await this.applySliceExtras(args, sliceModel, nozzleDiam, sliceBambuOptions, liveExtruder, liveFilamentType, { host, serial: bambuSerial, token: bambuToken });
                         result = await this.stlManipulator.sliceSTL(String(args.stl_path), slicerType, slicerPath, activeSlicerProfile, undefined, // progressCallback
                         printerPreset, sliceBambuOptions);
+                        await this.verifySlicedOutput(result, sliceModel);
                         if (sliceNotes.length > 0)
                             result = { sliced_file: result, notes: sliceNotes };
                         break;
@@ -2337,6 +2377,7 @@ class BambuPrinterMCPServer {
                         }
                         const threeMfFilename = path.basename(threeMFPath);
                         const projectName = threeMfFilename.replace(/\.3mf$/i, '');
+                        await this.assertPrintableGcode(threeMFPath, printModel);
                         result = await this.bambu.print3mf(host, bambuSerial, bambuToken, {
                             printerModel: printModel,
                             projectName,
@@ -2371,6 +2412,7 @@ class BambuPrinterMCPServer {
                         const collarAnalysis = await analyzeCollarCharm3MF(preparedThreeMFPath, 0);
                         const inventory = await this.preflightCollarCharmPolicy(host, bambuSerial, bambuToken, printModel, printNozzle);
                         const projectName = path.basename(preparedThreeMFPath).replace(/\.3mf$/i, '');
+                        await this.assertPrintableGcode(preparedThreeMFPath, printModel);
                         result = await this.bambu.print3mf(host, bambuSerial, bambuToken, {
                             printerModel: printModel,
                             projectName,

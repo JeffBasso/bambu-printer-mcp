@@ -113,12 +113,43 @@ function flattenByName(leafName, index) {
         cursor = typeof parent === "string" && parent.length > 0 ? parent : undefined;
     }
     // Merge root-most parent first, leaf last (so leaf wins).
+    // Newer BBL machine profiles (H2C, H3C, ...) keep their G-code in separate
+    // "template" profiles named in an `include` list, e.g.
+    //   "include": ["Bambu Lab H2C 0.4 nozzle template machine_start_gcode", ...]
+    // Ignoring `include` silently leaves the generic fdm_machine_common G-code
+    // in place (no filament load, wrong temps) -- that reached a real printer.
+    // So at each level: parent < that level's includes < that level's own keys.
     const merged = {};
     for (let i = chain.length - 1; i >= 0; i--) {
-        Object.assign(merged, chain[i]);
+        const level = chain[i];
+        for (const incName of includeNames(level)) {
+            const inc = index.get(incName);
+            if (!inc) {
+                throw new Error(`Profile "${String(level["name"])}" includes "${incName}", which is not in the profile tree. ` +
+                    `Refusing to flatten: its G-code would silently fall back to a generic block.`);
+            }
+            for (const [k, v] of Object.entries(inc.data)) {
+                if (INCLUDE_META_KEYS.has(k))
+                    continue;
+                merged[k] = v;
+            }
+        }
+        Object.assign(merged, level);
     }
+    delete merged["include"];
     return merged;
 }
+const INCLUDE_META_KEYS = new Set(["name", "type", "from", "instantiation", "inherits", "setting_id", "include"]);
+function includeNames(level) {
+    const inc = level["include"];
+    if (typeof inc === "string" && inc.length > 0)
+        return [inc];
+    if (Array.isArray(inc))
+        return inc.filter((v) => typeof v === "string" && v.length > 0);
+    return [];
+}
+/** Exported for tests. */
+export const __test = { flattenByName, buildNameIndex };
 /* -------------------------------------------------------------------------- */
 /* CLI post-processing                                                         */
 /* -------------------------------------------------------------------------- */

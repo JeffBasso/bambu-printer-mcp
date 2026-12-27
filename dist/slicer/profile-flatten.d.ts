@@ -60,6 +60,35 @@ export interface FlattenOptions {
     /** BambuStudio display name, e.g. "Textured PEI Plate" or "Cool Plate". */
     bedType?: string;
 }
+interface IndexedProfile {
+    filePath: string;
+    data: Record<string, unknown>;
+}
+type NameIndex = Map<string, IndexedProfile>;
+/**
+ * Build a name -> {filePath, data} map for every JSON in
+ * <profilesRoot>/<vendor>/{machine,process,filament}/.
+ *
+ * The `name` field inside each JSON is the lookup key (this is what
+ * `inherits` references). We index every file, including non-instantiable
+ * abstract bases like `fdm_machine_common` and `fdm_bbl_3dp_001_common`,
+ * because those are the parents we'll walk to.
+ */
+declare function buildNameIndex(profilesRoot: string, vendor: string): Promise<NameIndex>;
+/**
+ * Resolve the full inheritance chain for `leafName` and return a single
+ * deep-merged object. Child wins on key collision.
+ *
+ * Throws on:
+ *   - Unknown name (broken `inherits` reference).
+ *   - Cycles (A -> B -> A).
+ */
+declare function flattenByName(leafName: string, index: NameIndex): Record<string, unknown>;
+/** Exported for tests. */
+export declare const __test: {
+    flattenByName: typeof flattenByName;
+    buildNameIndex: typeof buildNameIndex;
+};
 /**
  * Flatten the leaf profiles, post-process for CLI, and write to temp files.
  *
@@ -73,3 +102,4 @@ export declare function flattenForCli(opts: FlattenOptions): Promise<FlattenedPr
  * paths tried when nothing is found.
  */
 export declare function detectProfilesRoot(slicerPath?: string): string;
+export {};

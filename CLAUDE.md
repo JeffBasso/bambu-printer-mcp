@@ -40,6 +40,8 @@
 - Stay on the nozzle that holds the loaded filament; don't switch heads to make a part fit.
 - Slice STLs only; the CLI can't parse hand-built 3MFs (-6). Multi-part plates come from `extra_stl_paths`.
 - STLs carry no per-part settings: pass `walls`/`infill` (patched into a temp copy of the process profile) or the preset's 2 walls / 15% apply.
+- Flattening must resolve `include`: H2C/H3C machine and some filament profiles keep their G-code in "template" profiles. Losing them gives generic G-code with no filament load.
+- Every slice is checked (`gcode-check.ts`): Bambu start block for the model, filament load before layer 1, first-layer temp from the filament profile. Never bypass this to print.
 - After slicing, `open_in_slicer` shows the result in the GUI; never print without an explicit go-ahead.
 
 ## Safety

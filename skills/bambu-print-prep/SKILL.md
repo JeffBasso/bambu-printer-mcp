@@ -51,7 +51,8 @@ A checklist for every print sent through the `bambu-printer` MCP tools. Work thr
 - Printer profile: the real model, for example "Bambu Lab H2C 0.4 nozzle". Set `BAMBU_MODEL` to match, and don't let the profile fall back to another printer.
 - Filament profile: the loaded material, for example "Bambu PETG Basic @BBL H2C". Process: 0.20 mm Standard unless the part needs otherwise.
 - Check the bed plate type in the slice against the plate actually on the printer.
-- Walls and infill: an STL carries no per-part settings, so the slice uses the preset's 2 walls and 15% infill unless you pass `walls` and `infill`. Pass the part's own values (for example `walls: 4, infill: 40` for the IH454 structural parts).
+- Walls and infill: an STL carries no per-part settings, so the slice uses the preset's 2 walls and 15% infill unless you pass `walls` and `infill`. Test or dry-run prints can stay at the preset; real parts get their own values (for example `walls: 4, infill: 40` for the IH454 structural parts in ASA).
+- Verify the start G-code and filament load before printing. The server checks every slice: the G-code must start with Bambu's machine block for this printer (`;===== machine: H2C ...`), load filament (`M620 S<n>A` / `T<n>`) before layer 1, and set the filament profile's first-layer nozzle temperature (for example 245 °C for PETG Basic on the H2C). A slice that fails is deleted. Never print a file that fails, an old copy of it, or anything showing `G29 ;Home` or "Draw the first line" purge comments: that is generic G-code that heats up and prints with no filament loaded.
 
 ## 7. Pre-flight checks on the printer
 - `get_printer_status`: the printer is idle (no job running), there are no HMS errors, and nothing it reports conflicts with the slice.

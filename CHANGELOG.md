@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Fixed (1.1.5)
+
+- Profile flattening now resolves `include`. H2C (and other newer BBL machines and filaments) keep their start, end, layer-change and filament-change G-code in separate "template" profiles; ignoring `include` left the generic fdm_machine_common stub (G28/G29/M109 S205, purge lines at X10, no filament load), and a real H2C print heated up and ran with no filament. A missing include now fails the flatten instead of falling back.
+
+### Added (1.1.5)
+
+- G-code safety check (`src/slicer/gcode-check.ts`). `slice_stl` and `slice_with_template` reject and delete a slice unless its G-code has the Bambu machine start block for the configured model, a filament load (M620 S<n>A / T<n>) before the first layer, and the filament profile's first-layer nozzle temperature. `print_3mf` refuses pre-sliced files that fail the same check. `BAMBU_SKIP_GCODE_CHECK=true` turns it off.
+
 ### Fixed
 - **Long parts on H2C/H2D no longer fail with -50 ("no object fully inside").** The CLI force-arranges every STL unless `--arrange 0`, and its arrange ignores each nozzle's reachable area, so a 305 mm part landed just outside the right nozzle's x 25–330 strip. `slice_stl` now lets the slicer's own arrange try first and, on -50, places a single STL itself (Z rotation only; drawn orientation if it fits, else a quarter turn front to back), inside the chosen nozzle's area and clear of the back keep-out zone (x 145–251, y 310–326), then retries with `--arrange 0` (`auto_place`, default on). The blind `--rotate 90` (`auto_rotate`) is gone; `auto_rotate: false` still disables auto placement. Verified live on an H2C with the IH454 base.
 - -50 failures now carry a hint explaining the per-nozzle areas.
