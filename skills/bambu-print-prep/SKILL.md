@@ -79,6 +79,18 @@ A checklist for every print sent through the `bambu-printer` MCP tools. Work thr
 - Ask how the part fits before the next plate goes, especially for test or dry-run prints.
 - Record any change (orientation, tolerance, supports) so the next run of the same plate starts from the fix.
 
+## Using the sherlopecs bambu-mcp server (now the main one)
+The same checklist applies; these are its tools for each step. Every printer command needs `confirm=true`; starting a print also needs `plate_clear=true`, which you only set after looking at a fresh camera picture.
+- Setup check: `bambu_env` (Studio, presets, templates), `printer_status` (AMS units and which nozzle each feeds, spool %, drying, nozzles, HMS decoded).
+- Template: slicing an STL needs a template captured once from an H2C project saved in Studio (`template_capture`). Use it for every plate so Studio's own settings and real start G-code are used.
+- Build and slice: `project_build` (STLs onto a plate from the template), `project_set` (supports, walls, infill), `slice_project`.
+- Check the result: `gcode_summary` / `gcode_query` (time, grams, first-layer temp, filament load), `gcode_layer_image` for a quick look.
+- Preview (default, every print): `studio_open` the sliced file so Bambu Studio pops up on the person's screen with the Preview tab, give them the path too, and WAIT for an explicit "go".
+- Pre-flight: `print_preflight` (filament on the right nozzle, reach, AMS match), `printer_camera` for the bed.
+- Print: `printer_upload` then `print_start` (confirm + plate_clear). Then `printer_status` to confirm it is running, and a camera picture once the first layer is down.
+- Errors: `hms_lookup`. Drying: `ams_dry`.
+- Gaps on the H2C: not tested on it by the author, no nozzle-rack selection, no final start-G-code check (verify with `gcode_query` yourself: real Bambu start block, M620/T load before layer 1, first-layer temp matching the filament).
+
 ## Things this server can't do
 - Live video can't go to a web page or artifact: the camera stream is RTSPS on the local network. Use snapshots, or Bambu Studio's Device tab or Bambu Handy for live view.
 - Opening the AMS HT lid can end a running dry. Recheck the drying state with `get_printer_status` after anyone handles the spool, and restart it if needed.
