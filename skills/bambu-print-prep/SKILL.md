@@ -37,6 +37,7 @@ A checklist for every print sent through the `bambu-printer` MCP tools. Work thr
 - Filament: find the tray the slice uses (`get_printer_filaments` / status `ams[].tray[]`). Its type must match the slice, and the remaining amount must cover the slice's filament estimate with at least 10% margin. Remaining = `remain`% × spool weight. If it's short, don't start; report the shortfall.
 - If that AMS unit is drying, say so. Drying and printing from the same unit can conflict.
 - `camera_snapshot`: the bed is clear and the plate is seated. Look at the picture; don't assume.
+- The slicer and upload tools read files on the person's PC, so the project must be in a folder connected to the session.
 
 ## 7. Start, only with a go-ahead
 - The person must have said to print this plate. A go-ahead covers the plates they named, not the whole project.
