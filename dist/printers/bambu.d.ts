@@ -1,5 +1,40 @@
+/** HMS 0x0500C04C: "The AMS is currently drying. Please do not start the process again." */
+export declare const DRYING_ALREADY_RUNNING = 83935308;
+/**
+ * Drying-related error codes, with Bambu's own English text (from the HMS
+ * text tables shipped in ha-bambulab scripts/hms_error_text/hms_en.json).
+ */
+export declare const DRYING_ERROR_MESSAGES: Record<number, string>;
+export declare function formatErrCode(code: number): string;
+export declare function describeDryingError(code: number): string;
+export type DryingReply = {
+    result: string;
+    errCode: number;
+    reason?: string;
+};
+/**
+ * Build an ams_filament_drying payload in ha-bambulab's layout. Stop sends
+ * mode 0 with every other field zeroed / empty.
+ */
+export declare function buildAmsDryingPayload(action: "start" | "stop", amsId: number, opts?: {
+    tempC?: number;
+    hours?: number;
+    filament?: string;
+    rotateTray?: boolean;
+    sequenceId?: string;
+}): Record<string, unknown>;
+/** Find an AMS unit by id in a print report (report.ams.ams[]). */
+export declare function findAmsUnit(report: Record<string, any> | null | undefined, amsId: number): Record<string, any> | null;
+/** Remaining drying minutes for a unit (dry_time), or null if not reported. */
+export declare function amsDryingRemaining(unit: Record<string, any> | null): number | null;
 interface BambuPrintOptionsInternal {
     projectName: string;
+    /**
+     * BAMBU_MODEL id (e.g. "h2d", "h2c"). Used alongside the serial prefix to
+     * pick the H2-series FTP/project path, since not every H2 model's serial
+     * prefix is known (the H2C's isn't documented).
+     */
+    printerModel?: string;
     filePath: string;
     useAMS?: boolean;
     plateIndex?: number;
@@ -58,6 +93,31 @@ export declare class BambuImplementation {
         filament?: string;
         rotateTray?: boolean;
     }): Promise<any>;
+    /** Monotonic sequence ids so the printer's reply can be matched to the command. */
+    private sequenceCounter;
+    private nextSequenceId;
+    /** Timings for the drying flow; tests shrink these. */
+    dryingTiming: {
+        replyTimeoutMs: number;
+        statusTimeoutMs: number;
+        stopWaitMs: number;
+        verifyStopMs: number;
+        pollIntervalMs: number;
+    };
+    /**
+     * Publish an ams_filament_drying command and wait for the printer's echo
+     * (print.command "ams_filament_drying", or any print message carrying our
+     * sequence_id and a result). Returns null if no reply arrived in time.
+     */
+    private sendDryingCommand;
+    /**
+     * Ask for a full status push and return the unit's remaining drying
+     * minutes (ams[].dry_time). Falls back to the cached report; null if the
+     * unit's drying state is unknown.
+     */
+    private readAmsDryingRemaining;
+    /** Poll until the unit reports dry_time 0, or the deadline passes. Returns the last reading. */
+    private waitForDryingToEnd;
     skipObjects(host: string, serial: string, token: string, objectIds: number[]): Promise<{
         status: string;
         message: string;

@@ -14,7 +14,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import JSZip from "jszip";
 import { analyze3MFAmsRequirements, analyze3MFPlateObjects, analyzeCollarCharm3MF } from "../dist/3mf_parser.js";
-import { BambuImplementation } from "../dist/printers/bambu.js";
+import { BambuImplementation, describeDryingError } from "../dist/printers/bambu.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -230,7 +230,7 @@ test("printer model safety: schema requires bambu_model, rejects missing/invalid
   );
   assert.deepEqual(
     print3mfTool.inputSchema.properties.bambu_model.enum,
-    ["p1s", "p1p", "x1c", "x1e", "a1", "a1mini", "h2d", "h2s"],
+    ["p1s", "p1p", "x1c", "x1e", "a1", "a1mini", "h2d", "h2s", "h2c"],
     "print_3mf bambu_model must enumerate all valid models"
   );
 
@@ -518,6 +518,36 @@ test("H2 ams_slots expand into project-level ams_mapping and ams_mapping2", asyn
   }
 });
 
+test("H2C uses the H2 FTP-root project path even when its serial prefix is unknown", async () => {
+  const threeMfPath = await writeSliced3mfFixture({
+    name: "h2c-single",
+    projectFilamentIds: ["GFL01"],
+    projectFilamentColors: ["#46A8F9"],
+    projectFilamentTypes: ["PLA"],
+    plateFilamentIds: [1],
+  });
+  const bambu = new BambuImplementation();
+  let publishedPayload = null;
+  const uploads = [];
+  bambu.ftpUpload = async (...args) => { uploads.push(args); };
+  bambu.getPrinter = async () => ({ publish: async (payload) => { publishedPayload = payload; } });
+  try {
+    const result = await bambu.print3mf("127.0.0.1", "ZZZZTEST0000000", "TEST_TOKEN", {
+      printerModel: "h2c",
+      projectName: "h2c-single",
+      filePath: threeMfPath,
+      plateIndex: 0,
+      useAMS: true,
+      amsSlots: [0],
+      bedType: "textured_plate",
+    });
+    assert.equal(result.status, "success");
+    assert.match(publishedPayload.print.url, /^ftp:\/\/\//);
+  } finally {
+    fs.rmSync(threeMfPath, { force: true });
+  }
+});
+
 test("H2 two-color ams_slots expand at sparse project-level filament positions", async () => {
   const threeMfPath = await writeSliced3mfFixture({
     name: "h2d-two-color-project-filament",
@@ -788,14 +818,56 @@ test("set_ams_drying enforces temperature and hours limits", async () => {
   );
 });
 
-test("set_ams_drying sends ams_filament_drying for start on an AMS HT", async () => {
-  const bambu = new BambuImplementation();
-  let publishPayload = null;
-  bambu.getPrinter = async () => ({
-    publish: async (payload) => {
-      publishPayload = payload;
+// A fake MQTT printer: records publishes, keeps per-unit dry_time, and
+// answers ams_filament_drying with a push_status-style echo.
+function makeDryingPrinter({ dryTime = 0, startReply, stopReply, stopEndsDry = true, echoCommand = true } = {}) {
+  const listeners = new Set();
+  const published = [];
+  const state = { dryTime };
+  const emit = (print) => {
+    const buf = Buffer.from(JSON.stringify({ print }));
+    for (const fn of [...listeners]) fn("device/X/report", buf);
+  };
+  const printer = {
+    published,
+    state,
+    on(event, fn) { if (event === "rawMessage") listeners.add(fn); },
+    removeListener(event, fn) { listeners.delete(fn); },
+    async publish(msg) {
+      published.push(msg);
+      if (msg.pushing?.command === "pushall") {
+        setImmediate(() => emit({ command: "push_status", ams: { ams: [{ id: "128", dry_time: state.dryTime }] } }));
+        return;
+      }
+      const p = msg.print;
+      if (p?.command !== "ams_filament_drying") return;
+      const ok = { result: "success", err_code: 0 };
+      let reply = p.mode === 0 ? (stopReply === undefined ? ok : stopReply) : (startReply ? startReply(state) : ok);
+      if (reply === null) return; // no reply
+      if (reply.result === "success") {
+        if (p.mode === 0 && stopEndsDry) state.dryTime = 0;
+        if (p.mode === 1) state.dryTime = p.duration * 60;
+      }
+      const echo = { sequence_id: p.sequence_id, ...reply };
+      if (echoCommand) Object.assign(echo, { command: "ams_filament_drying", ams_id: p.ams_id });
+      else echo.command = "push_status";
+      setImmediate(() => emit(echo));
     },
-  });
+  };
+  return printer;
+}
+
+function fastDrying(bambu) {
+  bambu.dryingTiming = { replyTimeoutMs: 150, statusTimeoutMs: 100, stopWaitMs: 400, verifyStopMs: 150, pollIntervalMs: 20 };
+}
+
+const dryCommands = (printer) => printer.published.filter((m) => m.print?.command === "ams_filament_drying").map((m) => m.print);
+
+test("set_ams_drying start uses the ha-bambulab payload and reports the printer's success", async () => {
+  const bambu = new BambuImplementation();
+  fastDrying(bambu);
+  const printer = makeDryingPrinter();
+  bambu.getPrinter = async () => printer;
 
   const result = await bambu.setAmsDrying("127.0.0.1", "SERIAL", "TOKEN", "start", 128, {
     tempC: 80,
@@ -803,54 +875,153 @@ test("set_ams_drying sends ams_filament_drying for start on an AMS HT", async ()
     filament: "PPA-CF",
   });
 
-  assert.deepEqual(publishPayload, {
-    print: {
-      sequence_id: "0",
-      ams_id: 128,
-      command: "ams_filament_drying",
-      cooling_temp: 45,
-      duration: 8,
-      humidity: 0,
-      mode: 1,
-      rotate_tray: false,
-      temp: 80,
-      filament: "PPA-CF",
-    },
+  const cmds = dryCommands(printer);
+  assert.equal(cmds.length, 1);
+  const { sequence_id, ...rest } = cmds[0];
+  assert.equal(typeof sequence_id, "string");
+  assert.deepEqual(rest, {
+    command: "ams_filament_drying",
+    ams_id: 128,
+    temp: 80,
+    cooling_temp: 45,
+    duration: 8,
+    humidity: 0,
+    mode: 1,
+    rotate_tray: false,
+    filament: "PPA-CF",
+    close_power_conflict: false,
   });
   assert.equal(result.status, "success");
   assert.equal(result.action, "start");
   assert.equal(result.ams_id, 128);
-  assert.match(result.message, /started at 80 C for 8 h for AMS 128/i);
+  assert.equal(result.restarted, false);
+  assert.match(result.message, /started at 80 C for 8 h for AMS 128.*acknowledged/i);
 });
 
-test("set_ams_drying sends ams_filament_drying for stop", async () => {
+test("set_ams_drying stop sends mode 0 with cooling_temp 0, empty filament and close_power_conflict false", async () => {
   const bambu = new BambuImplementation();
-  let publishPayload = null;
-  bambu.getPrinter = async () => ({
-    publish: async (payload) => {
-      publishPayload = payload;
-    },
-  });
+  fastDrying(bambu);
+  const printer = makeDryingPrinter({ dryTime: 58 });
+  bambu.getPrinter = async () => printer;
 
-  const result = await bambu.setAmsDrying("127.0.0.1", "SERIAL", "TOKEN", "stop", 0);
+  const result = await bambu.setAmsDrying("127.0.0.1", "SERIAL", "TOKEN", "stop", 128);
 
-  assert.deepEqual(publishPayload, {
-    print: {
-      sequence_id: "0",
-      ams_id: 0,
-      command: "ams_filament_drying",
-      cooling_temp: 40,
-      duration: 0,
-      humidity: 0,
-      mode: 0,
-      rotate_tray: false,
-      temp: 0,
-    },
+  const cmds = dryCommands(printer);
+  assert.equal(cmds.length, 1);
+  const { sequence_id, ...rest } = cmds[0];
+  assert.deepEqual(rest, {
+    command: "ams_filament_drying",
+    ams_id: 128,
+    temp: 0,
+    cooling_temp: 0,
+    duration: 0,
+    humidity: 0,
+    mode: 0,
+    rotate_tray: false,
+    filament: "",
+    close_power_conflict: false,
   });
   assert.equal(result.status, "success");
   assert.equal(result.action, "stop");
-  assert.equal(result.ams_id, 0);
-  assert.match(result.message, /stopped.*AMS 0/i);
+  assert.equal(result.remaining_minutes, 0);
+  assert.match(result.message, /stopped.*AMS 128.*acknowledged/i);
+});
+
+test("set_ams_drying stop reports a printer rejection instead of success", async () => {
+  const bambu = new BambuImplementation();
+  fastDrying(bambu);
+  const printer = makeDryingPrinter({ dryTime: 58, stopReply: { result: "fail", err_code: 0 }, echoCommand: false });
+  bambu.getPrinter = async () => printer;
+
+  await assert.rejects(
+    bambu.setAmsDrying("127.0.0.1", "SERIAL", "TOKEN", "stop", 128),
+    /rejected the drying stop for AMS 128.*result "fail" with no error code/i
+  );
+});
+
+test("set_ams_drying start while already drying stops, waits for the dry to end, then starts", async () => {
+  const bambu = new BambuImplementation();
+  fastDrying(bambu);
+  const printer = makeDryingPrinter({
+    dryTime: 58,
+    startReply: (state) => (state.dryTime > 0 ? { result: "fail", err_code: 83935308 } : { result: "success", err_code: 0 }),
+  });
+  bambu.getPrinter = async () => printer;
+
+  const result = await bambu.setAmsDrying("127.0.0.1", "SERIAL", "TOKEN", "start", 128, { tempC: 80, hours: 8 });
+
+  const modes = dryCommands(printer).map((c) => c.mode);
+  assert.deepEqual(modes, [0, 1]);
+  assert.equal(result.status, "success");
+  assert.equal(result.restarted, true);
+  assert.match(result.message, /previous dry was stopped first/i);
+  assert.deepEqual(result.steps.map((s) => s.step), ["stop_existing", "wait_for_stop", "start"]);
+});
+
+test("set_ams_drying falls back to stop-and-restart when the printer answers 0x0500C04C", async () => {
+  const bambu = new BambuImplementation();
+  fastDrying(bambu);
+  // Status reports never show the unit, so the first start goes out blind.
+  const printer = makeDryingPrinter({
+    dryTime: 30,
+    startReply: (state) => (state.dryTime > 0 ? { result: "fail", err_code: 83935308 } : { result: "success", err_code: 0 }),
+  });
+  const realPublish = printer.publish.bind(printer);
+  let hideStatus = true;
+  printer.publish = async (msg) => {
+    if (msg.pushing && hideStatus) { printer.published.push(msg); hideStatus = false; return; }
+    return realPublish(msg);
+  };
+  bambu.getPrinter = async () => printer;
+
+  const result = await bambu.setAmsDrying("127.0.0.1", "SERIAL", "TOKEN", "start", 128, { tempC: 70, hours: 2 });
+
+  assert.deepEqual(dryCommands(printer).map((c) => c.mode), [1, 0, 1]);
+  assert.equal(result.status, "success");
+  assert.equal(result.restarted, true);
+  assert.equal(result.steps[0].reply.err_code_hex, "0x0500C04C");
+  assert.match(result.steps[0].reply.meaning, /currently drying/i);
+});
+
+test("set_ams_drying does not start if the existing dry never reports ended", async () => {
+  const bambu = new BambuImplementation();
+  fastDrying(bambu);
+  const printer = makeDryingPrinter({ dryTime: 58, stopEndsDry: false });
+  bambu.getPrinter = async () => printer;
+
+  await assert.rejects(
+    bambu.setAmsDrying("127.0.0.1", "SERIAL", "TOKEN", "start", 128, { tempC: 80, hours: 8 }),
+    /already drying.*still reported 58 min.*not sent/i
+  );
+  assert.deepEqual(dryCommands(printer).map((c) => c.mode), [0]);
+});
+
+test("set_ams_drying maps start rejections to Bambu's error text", async () => {
+  const bambu = new BambuImplementation();
+  fastDrying(bambu);
+  const printer = makeDryingPrinter({ startReply: () => ({ result: "fail", err_code: 0x0500c04e }) });
+  bambu.getPrinter = async () => printer;
+
+  await assert.rejects(
+    bambu.setAmsDrying("127.0.0.1", "SERIAL", "TOKEN", "start", 128, { tempC: 60, hours: 4 }),
+    /connect a power adapter to the AMS-HT.*0x0500C04E/i
+  );
+});
+
+test("set_ams_drying says unconfirmed when the printer never replies", async () => {
+  const bambu = new BambuImplementation();
+  fastDrying(bambu);
+  const printer = makeDryingPrinter({ startReply: () => null });
+  bambu.getPrinter = async () => printer;
+
+  const result = await bambu.setAmsDrying("127.0.0.1", "SERIAL", "TOKEN", "start", 128, { tempC: 60, hours: 4 });
+  assert.equal(result.status, "unconfirmed");
+  assert.match(result.message, /did not reply/i);
+});
+
+test("describeDryingError explains 0x0500C04C", () => {
+  assert.match(describeDryingError(83935308), /AMS is currently drying.*0x0500C04C/);
+  assert.match(describeDryingError(0), /no error code/);
 });
 
 test("stdio transport: initialize, list tools, call success + structured failure", async (t) => {

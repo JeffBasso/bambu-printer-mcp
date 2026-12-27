@@ -39,7 +39,7 @@ const DEFAULT_BAMBU_MODEL =
 const DEFAULT_BED_TYPE = process.env.BED_TYPE?.trim().toLowerCase() || "textured_plate";
 const DEFAULT_NOZZLE_DIAMETER = process.env.NOZZLE_DIAMETER?.trim() || "0.4";
 
-const VALID_BAMBU_MODELS = ["p1s", "p1p", "x1c", "x1e", "a1", "a1mini", "h2d", "h2s"] as const;
+const VALID_BAMBU_MODELS = ["p1s", "p1p", "x1c", "x1e", "a1", "a1mini", "h2d", "h2s", "h2c"] as const;
 type BambuModel = typeof VALID_BAMBU_MODELS[number];
 
 const VALID_BED_TYPES = ["textured_plate", "cool_plate", "engineering_plate", "hot_plate", "supertack_plate"] as const;
@@ -55,6 +55,10 @@ const BAMBU_MODEL_PRESETS: Record<string, (nozzle: string) => string> = {
   a1mini: (n) => `Bambu Lab A1 mini ${n} nozzle`,
   h2d: (n) => `Bambu Lab H2D ${n} nozzle`,
   h2s: (n) => `Bambu Lab H2S ${n} nozzle`,
+  // Bambu Studio ships native H2C machine/process/filament profiles
+  // (resources/profiles/BBL/machine/"Bambu Lab H2C 0.4 nozzle.json",
+  // "0.20mm Standard @BBL H2C", "Bambu PLA Basic @BBL H2C").
+  h2c: (n) => `Bambu Lab H2C ${n} nozzle`,
 };
 
 const FILAMENT_PROFILE_DIR =
@@ -68,6 +72,7 @@ const FILAMENT_MODEL_CODES: Record<string, string> = {
   a1mini: "A1M",
   h2d: "H2D",
   h2s: "H2S",
+  h2c: "H2C",
 };
 
 type FilamentProfileIndex = {
@@ -841,6 +846,7 @@ class BambuPrinterMCPServer {
                 { const: "a1mini", title: "A1 Mini" },
                 { const: "h2d", title: "H2D" },
                 { const: "h2s", title: "H2S" },
+                { const: "h2c", title: "H2C" },
               ],
             },
           },
@@ -1232,7 +1238,7 @@ class BambuPrinterMCPServer {
                 },
                 bambu_model: {
                   type: "string",
-                  enum: ["p1s", "p1p", "x1c", "x1e", "a1", "a1mini", "h2d", "h2s"],
+                  enum: ["p1s", "p1p", "x1c", "x1e", "a1", "a1mini", "h2d", "h2s", "h2c"],
                   description: "Optional model hint used to resolve Bambu/Orca filament profile JSONs for each tray."
                 },
                 nozzle_diameter: {
@@ -1252,7 +1258,7 @@ class BambuPrinterMCPServer {
                 plate_index: { type: "number", description: "0-based plate index to inspect (default: 0)" },
                 bambu_model: {
                   type: "string",
-                  enum: ["p1s", "p1p", "x1c", "x1e", "a1", "a1mini", "h2d", "h2s"],
+                  enum: ["p1s", "p1p", "x1c", "x1e", "a1", "a1mini", "h2d", "h2s", "h2c"],
                   description: "Optional model hint used to resolve Bambu/Orca filament profile JSONs for each tray."
                 },
                 nozzle_diameter: { type: "string", description: "Nozzle diameter in mm (default: 0.4)" },
@@ -1397,7 +1403,7 @@ class BambuPrinterMCPServer {
                 template_dir: { type: "string", description: "Optional template directory override when resolving template_name." },
                 bambu_model: {
                   type: "string",
-                  enum: ["p1s", "p1p", "x1c", "x1e", "a1", "a1mini", "h2d", "h2s"],
+                  enum: ["p1s", "p1p", "x1c", "x1e", "a1", "a1mini", "h2d", "h2s", "h2c"],
                   description: "REQUIRED: Bambu Lab printer model. Ask the user if not known. Using the wrong model can damage the printer."
                 },
                 slicer_type: {
@@ -1441,7 +1447,7 @@ class BambuPrinterMCPServer {
                 stl_path: { type: "string", description: "Path to the STL or 3MF file to slice" },
                 bambu_model: {
                   type: "string",
-                  enum: ["p1s", "p1p", "x1c", "x1e", "a1", "a1mini", "h2d", "h2s"],
+                  enum: ["p1s", "p1p", "x1c", "x1e", "a1", "a1mini", "h2d", "h2s", "h2c"],
                   description: "REQUIRED: Bambu Lab printer model. Ask the user if not known. Using the wrong model can damage the printer."
                 },
                 slicer_type: {
@@ -1751,7 +1757,7 @@ class BambuPrinterMCPServer {
           },
           {
             name: "set_ams_drying",
-            description: "Start or stop the AMS filament drying cycle on an AMS 2 Pro (ams_id 0-3, 45-65 C) or AMS HT (ams_id 128-135, 45-85 C; the first HT is usually 128). Sends the same ams_filament_drying MQTT command as the Bambu app. Requires LAN-only + Developer Mode. Confirm with get_printer_status (ams[].dry_time / dry_setting).",
+            description: "Start or stop the AMS filament drying cycle on an AMS 2 Pro (ams_id 0-3, 45-65 C) or AMS HT (ams_id 128-135, 45-85 C; the first HT is usually 128). Sends the ams_filament_drying MQTT command (same layout as ha-bambulab) and reads the printer's reply, so a rejection is reported as an error with Bambu's explanation. Starting while the unit is already drying stops the current dry, waits until the printer reports it ended, then starts with the new settings. Requires LAN-only + Developer Mode.",
             inputSchema: {
               type: "object",
               properties: {
@@ -1774,7 +1780,7 @@ class BambuPrinterMCPServer {
                 },
                 filament: {
                   type: "string",
-                  description: "Optional filament type label (e.g. PPA-CF). Sent only if given."
+                  description: "Optional filament type label (e.g. PPA-CF). Sent as an empty string if not given."
                 },
                 rotate_tray: {
                   type: "boolean",
@@ -1796,7 +1802,7 @@ class BambuPrinterMCPServer {
                 three_mf_path: { type: "string", description: "Path to the 3MF file to print" },
                 bambu_model: {
                   type: "string",
-                  enum: ["p1s", "p1p", "x1c", "x1e", "a1", "a1mini", "h2d", "h2s"],
+                  enum: ["p1s", "p1p", "x1c", "x1e", "a1", "a1mini", "h2d", "h2s", "h2c"],
                   description: "REQUIRED: Bambu Lab printer model. Ask the user if not known. Using the wrong model can damage the printer."
                 },
                 bed_type: {
@@ -1846,8 +1852,8 @@ class BambuPrinterMCPServer {
                 template_dir: { type: "string", description: "Optional template directory override when resolving template_name." },
                 bambu_model: {
                   type: "string",
-                  enum: ["p1s", "p1p", "x1c", "x1e", "a1", "a1mini", "h2d", "h2s"],
-                  description: "REQUIRED: Bambu Lab printer model. H2D and H2S are the primary intended paths."
+                  enum: ["p1s", "p1p", "x1c", "x1e", "a1", "a1mini", "h2d", "h2s", "h2c"],
+                  description: "REQUIRED: Bambu Lab printer model. H2D, H2S and H2C are the primary intended paths."
                 },
                 host: { type: "string", description: "Hostname or IP of the printer (default: value from env)" },
                 bambu_serial: { type: "string", description: "Serial number (default: value from env)" },
@@ -2463,7 +2469,7 @@ class BambuPrinterMCPServer {
             }
 
             const parsed3MFData = await parse3MF(threeMFPath);
-            const isH2Print = printModel === "h2s" || printModel === "h2d";
+            const isH2Print = printModel === "h2s" || printModel === "h2d" || printModel === "h2c";
             let parsedAmsMapping: number[] | undefined;
             if (!isH2Print && parsed3MFData.slicerConfig?.ams_mapping) {
               const slots = Object.values(parsed3MFData.slicerConfig.ams_mapping)
@@ -2551,6 +2557,7 @@ class BambuPrinterMCPServer {
             const projectName = threeMfFilename.replace(/\.3mf$/i, '');
 
             result = await this.bambu.print3mf(host, bambuSerial, bambuToken, {
+              printerModel: printModel,
               projectName,
               filePath: threeMFPath,
               plateIndex: 0,
@@ -2611,6 +2618,7 @@ class BambuPrinterMCPServer {
 
             const projectName = path.basename(preparedThreeMFPath).replace(/\.3mf$/i, '');
             result = await this.bambu.print3mf(host, bambuSerial, bambuToken, {
+              printerModel: printModel,
               projectName,
               filePath: preparedThreeMFPath,
               plateIndex: collarAnalysis.plateIndex,

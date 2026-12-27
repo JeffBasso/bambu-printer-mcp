@@ -390,3 +390,27 @@ test("end-to-end: H2D matches GUI-sliced ground-truth shape for nozzle_volume_ty
   // printer_model must agree.
   assert.equal(flat.printer_model, "Bambu Lab H2D");
 });
+
+test("end-to-end against real BBL tree: H2C 0.4 nozzle flattens with native H2C profiles", async (t) => {
+  const profilesRoot = detectProfilesRoot();
+  try {
+    await fs.access(path.join(profilesRoot, "BBL", "machine", "Bambu Lab H2C 0.4 nozzle.json"));
+  } catch {
+    t.skip("BambuStudio profiles tree with H2C profiles not present on this machine");
+    return;
+  }
+
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "flat-h2c-"));
+  const result = await flattenForCli({
+    machineLeaf: "Bambu Lab H2C 0.4 nozzle",
+    processLeaf: "0.20mm Standard @BBL H2C",
+    filamentLeaves: ["Bambu PLA Basic @BBL H2C"],
+    profilesRoot,
+    tempDir,
+  });
+  const flat = JSON.parse(await fs.readFile(result.machinePath, "utf8"));
+  assert.equal(flat.inherits, "Bambu Lab H2C 0.4 nozzle");
+  assert.equal(flat.printer_model, "Bambu Lab H2C");
+  assert.ok(Array.isArray(flat.nozzle_volume_type) && flat.nozzle_volume_type.length >= 1);
+  assert.ok(Object.keys(flat).length > 100);
+});

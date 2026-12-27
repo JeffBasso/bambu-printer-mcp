@@ -40,10 +40,121 @@ const CLIENT_CREDS = loadClientCreds();
 
 const COMMAND_SETTLE_MS = 300;
 
+// ---------------------------------------------------------------------------
+// AMS drying helpers
+// ---------------------------------------------------------------------------
+
+/** HMS 0x0500C04C: "The AMS is currently drying. Please do not start the process again." */
+export const DRYING_ALREADY_RUNNING = 0x0500c04c;
+
+/**
+ * Drying-related error codes, with Bambu's own English text (from the HMS
+ * text tables shipped in ha-bambulab scripts/hms_error_text/hms_en.json).
+ */
+export const DRYING_ERROR_MESSAGES: Record<number, string> = {
+  0x0500c032: "Laser/Cutting module connected to the toolhead. The drying process has been automatically stopped.",
+  0x0500c045: "Please connect the power adapter to AMS 3H first, and then start drying.",
+  0x0500c04a: "AMS is calibrating, reading RFID or loading/unloading material, unable to initiate drying process, please wait.",
+  0x0500c04b: "Filament in AMS outlet, the high drying temperature may cause AMS blockage. Drying cannot be started. Please unload the filament first.",
+  0x0500c04c: "The AMS is currently drying. Please do not start the process again.",
+  0x0500c04d: "The device is currently in laser or cutting mode and cannot start drying.",
+  0x0500c04e: "Please connect a power adapter to the AMS-HT before starting the drying process.",
+  0x0500c04f: "The AMS is drying and cannot perform this operation at the moment.",
+  0x0500c07f: "Device is busy and cannot perform this operation. To proceed, please pause or stop the current task.",
+  0x0500c080: "The extruder is currently running and cannot perform this operation. To proceed, please pause or stop the current task first.",
+};
+
+export function formatErrCode(code: number): string {
+  return `0x${(code >>> 0).toString(16).toUpperCase().padStart(8, "0")}`;
+}
+
+export function describeDryingError(code: number): string {
+  if (!code) {
+    return "the printer answered result \"fail\" with no error code (err_code 0). The command format or firmware may not support this request.";
+  }
+  const text = DRYING_ERROR_MESSAGES[code >>> 0];
+  return text ? `${text} (err_code ${code}, ${formatErrCode(code)})` : `err_code ${code} (${formatErrCode(code)}).`;
+}
+
+export type DryingReply = { result: string; errCode: number; reason?: string };
+
+function summarizeDryingReply(reply: DryingReply | null): Record<string, unknown> | null {
+  if (!reply) return null;
+  return {
+    result: reply.result,
+    err_code: reply.errCode,
+    ...(reply.errCode ? { err_code_hex: formatErrCode(reply.errCode), meaning: DRYING_ERROR_MESSAGES[reply.errCode >>> 0] } : {}),
+    ...(reply.reason ? { reason: reply.reason } : {}),
+  };
+}
+
+/**
+ * Build an ams_filament_drying payload in ha-bambulab's layout. Stop sends
+ * mode 0 with every other field zeroed / empty.
+ */
+export function buildAmsDryingPayload(
+  action: "start" | "stop",
+  amsId: number,
+  opts: { tempC?: number; hours?: number; filament?: string; rotateTray?: boolean; sequenceId?: string } = {}
+): Record<string, unknown> {
+  const base = {
+    sequence_id: opts.sequenceId ?? "0",
+    command: "ams_filament_drying",
+    ams_id: amsId,
+    temp: 0,
+    cooling_temp: 0,
+    duration: 0,
+    humidity: 0,
+    mode: 0,
+    rotate_tray: false,
+    filament: "",
+    close_power_conflict: false,
+  };
+  if (action === "stop") return base;
+  return {
+    ...base,
+    temp: opts.tempC ?? 0,
+    // ha-bambulab: "Must be at least 45 or the command is ignored".
+    cooling_temp: 45,
+    duration: opts.hours ?? 0,
+    mode: 1,
+    rotate_tray: opts.rotateTray === true,
+    filament: opts.filament ?? "",
+  };
+}
+
+function parseRawPrint(raw: unknown): Record<string, any> | null {
+  try {
+    const text = Buffer.isBuffer(raw) ? raw.toString() : typeof raw === "string" ? raw : null;
+    if (text === null) return null;
+    const parsed = JSON.parse(text);
+    const msg = parsed?.print;
+    return msg && typeof msg === "object" ? msg : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Find an AMS unit by id in a print report (report.ams.ams[]). */
+export function findAmsUnit(report: Record<string, any> | null | undefined, amsId: number): Record<string, any> | null {
+  const units = report?.ams?.ams;
+  if (!Array.isArray(units)) return null;
+  return units.find((u: any) => u && Number(u.id) === amsId) ?? null;
+}
+
+/** Remaining drying minutes for a unit (dry_time), or null if not reported. */
+export function amsDryingRemaining(unit: Record<string, any> | null): number | null {
+  if (!unit || unit.dry_time === undefined || unit.dry_time === null) return null;
+  const n = Number(unit.dry_time);
+  return Number.isFinite(n) && n >= 0 ? n : null;
+}
+
 const MODEL_ID_TO_NAME: Record<string, string> = {
   O1D: "H2D",
   O1E: "H2D Pro",
   O1S: "H2S",
+  O1C: "H2C",
+  O1C2: "H2C",
   N2S: "A1",
   A1M: "A1 Mini",
   C11: "P1P",
@@ -55,6 +166,12 @@ const MODEL_ID_TO_NAME: Record<string, string> = {
 
 interface BambuPrintOptionsInternal {
   projectName: string;
+  /**
+   * BAMBU_MODEL id (e.g. "h2d", "h2c"). Used alongside the serial prefix to
+   * pick the H2-series FTP/project path, since not every H2 model's serial
+   * prefix is known (the H2C's isn't documented).
+   */
+  printerModel?: string;
   filePath: string;
   useAMS?: boolean;
   plateIndex?: number;
@@ -558,9 +675,12 @@ export class BambuImplementation {
     let remoteFileName = path.basename(options.filePath);
     remoteFileName = remoteFileName.replace(/\.gcode\.3mf\.gcode\.3mf$/i, ".gcode.3mf");
 
-    // H2S/H2D land files at the FTP root and reference them via ftp:///<name>.
+    // H2S/H2D/H2C land files at the FTP root and reference them via ftp:///<name>.
     // P1/A1/X1 use /cache/<name> and file:///sdcard/cache/<name>.
-    const isH2 = serial.startsWith("093") || serial.startsWith("094");
+    const isH2 =
+      serial.startsWith("093") ||
+      serial.startsWith("094") ||
+      /^h2/i.test(String(options.printerModel ?? "").trim());
     const remoteProjectPath = isH2 ? remoteFileName : `cache/${remoteFileName}`;
     const remoteUploadPath = isH2 ? `/${remoteFileName}` : `/cache/${remoteFileName}`;
     const projectUrl = isH2
@@ -1029,10 +1149,16 @@ export class BambuImplementation {
       throw new Error("ams_id must be 0-3 (AMS / AMS 2 Pro) or 128-135 (AMS HT).");
     }
 
-    // Payload format as sent by the Bambu UI (see ha-bambulab issue #1448).
-    let payload: Record<string, unknown>;
+    // Payload layout follows ha-bambulab's AMS_FILAMENT_DRYING_TEMPLATE
+    // (pybambu/commands.py) and _service_call_filament_drying
+    // (coordinator.py). The stop is the same template with mode 0 and every
+    // other field zeroed: cooling_temp 0, filament "", close_power_conflict
+    // false. Our earlier stop (cooling_temp 40, no filament /
+    // close_power_conflict fields) was rejected by H2 firmware with
+    // result "fail".
     let tempC = 0;
     let hours = 0;
+    let filament = "";
     if (normalizedAction === "start") {
       const maxTemp = isHt ? 85 : 65;
       if (options.tempC === undefined || !Number.isFinite(Number(options.tempC))) {
@@ -1046,47 +1172,233 @@ export class BambuImplementation {
       if (!Number.isInteger(hours) || hours < 1 || hours > 24) {
         throw new Error("hours must be an integer from 1 to 24.");
       }
-      payload = {
-        sequence_id: "0",
-        ams_id: normalizedAmsId,
-        command: "ams_filament_drying",
-        cooling_temp: 45,
-        duration: hours,
-        humidity: 0,
-        mode: 1,
-        rotate_tray: options.rotateTray === true,
-        temp: tempC,
-      };
-      if (options.filament && String(options.filament).trim()) {
-        payload.filament = String(options.filament).trim();
+      filament = options.filament ? String(options.filament).trim() : "";
+    }
+
+    const startPayload = (): Record<string, unknown> =>
+      buildAmsDryingPayload("start", normalizedAmsId, {
+        tempC,
+        hours,
+        filament,
+        rotateTray: options.rotateTray === true,
+        sequenceId: this.nextSequenceId(),
+      });
+    const stopPayload = (): Record<string, unknown> =>
+      buildAmsDryingPayload("stop", normalizedAmsId, { sequenceId: this.nextSequenceId() });
+
+    const unitLabel = `AMS ${normalizedAmsId}${isHt ? " (AMS HT)" : ""}`;
+    const steps: Array<Record<string, unknown>> = [];
+
+    if (normalizedAction === "stop") {
+      const payload = stopPayload();
+      const reply = await this.sendDryingCommand(printer, payload);
+      steps.push({ step: "stop", payload, reply: summarizeDryingReply(reply) });
+      if (reply && reply.result === "fail") {
+        throw new Error(
+          `Printer rejected the drying stop for ${unitLabel}: ${describeDryingError(reply.errCode)}`
+        );
       }
-    } else {
-      payload = {
-        sequence_id: "0",
+      const remaining = reply
+        ? await this.waitForDryingToEnd(printer, host, serial, token, normalizedAmsId, this.dryingTiming.verifyStopMs)
+        : null;
+      return {
+        status: reply ? "success" : "unconfirmed",
+        message: reply
+          ? `AMS drying stopped for ${unitLabel}; the printer acknowledged the command${remaining === 0 ? " and reports no drying time left" : remaining !== null ? ` but still reports ${remaining} min of drying left (it may still be winding down)` : ""}.`
+          : `Stop command sent to ${unitLabel}, but the printer did not reply within ${Math.round(this.dryingTiming.replyTimeoutMs / 1000)} s. Check get_printer_status (ams[].dry_time) to see whether drying ended.`,
+        action: "stop",
         ams_id: normalizedAmsId,
-        command: "ams_filament_drying",
-        cooling_temp: 40,
-        duration: 0,
-        humidity: 0,
-        mode: 0,
-        rotate_tray: false,
-        temp: 0,
+        remaining_minutes: remaining,
+        payload,
+        steps,
       };
     }
 
-    await printer.publish({ print: payload });
-    await sleep(COMMAND_SETTLE_MS);
-
-    const label = normalizedAction === "start"
-      ? `started at ${tempC} C for ${hours} h`
-      : "stopped";
-    return {
-      status: "success",
-      message: `AMS drying ${label} for AMS ${normalizedAmsId}${isHt ? " (AMS HT)" : ""}. Check get_printer_status (ams[].dry_time / dry_setting) to confirm the printer accepted it.`,
-      action: normalizedAction,
-      ams_id: normalizedAmsId,
-      payload,
+    // start: if this unit is already drying, the printer rejects a new start
+    // with 0x0500C04C. Stop it first, wait for a status report showing the
+    // dry has ended, then start with the new settings.
+    let stoppedExisting = false;
+    const stopExistingDry = async (reason: string): Promise<void> => {
+      const payload = stopPayload();
+      const reply = await this.sendDryingCommand(printer, payload);
+      steps.push({ step: "stop_existing", reason, payload, reply: summarizeDryingReply(reply) });
+      if (reply && reply.result === "fail") {
+        throw new Error(
+          `${unitLabel} is already drying and the printer rejected the stop needed before restarting: ${describeDryingError(reply.errCode)}`
+        );
+      }
+      const remaining = await this.waitForDryingToEnd(
+        printer, host, serial, token, normalizedAmsId, this.dryingTiming.stopWaitMs
+      );
+      steps.push({ step: "wait_for_stop", remaining_minutes: remaining });
+      if (remaining !== 0) {
+        throw new Error(
+          `${unitLabel} was already drying. A stop was sent, but after ${Math.round(this.dryingTiming.stopWaitMs / 1000)} s the printer ${remaining === null ? "had not reported the unit's drying state" : `still reported ${remaining} min of drying left`}, so the new start was not sent.`
+        );
+      }
+      stoppedExisting = true;
     };
+
+    const currentRemaining = await this.readAmsDryingRemaining(
+      printer, host, serial, token, normalizedAmsId, this.dryingTiming.statusTimeoutMs
+    );
+    if (currentRemaining !== null && currentRemaining > 0) {
+      await stopExistingDry(`already drying, ${currentRemaining} min left`);
+    }
+
+    let payload = startPayload();
+    let reply = await this.sendDryingCommand(printer, payload);
+    steps.push({ step: "start", payload, reply: summarizeDryingReply(reply) });
+    if (reply && reply.result === "fail" && reply.errCode === DRYING_ALREADY_RUNNING && !stoppedExisting) {
+      await stopExistingDry("printer reported a dry already running (0x0500C04C)");
+      payload = startPayload();
+      reply = await this.sendDryingCommand(printer, payload);
+      steps.push({ step: "start_retry", payload, reply: summarizeDryingReply(reply) });
+    }
+    if (reply && reply.result === "fail") {
+      throw new Error(`Printer rejected the drying start for ${unitLabel}: ${describeDryingError(reply.errCode)}`);
+    }
+
+    const settings = `${tempC} C for ${hours} h`;
+    return {
+      status: reply ? "success" : "unconfirmed",
+      message: reply
+        ? `AMS drying started at ${settings} for ${unitLabel}${stoppedExisting ? " (the previous dry was stopped first)" : ""}; the printer acknowledged the command.`
+        : `Start command (${settings}) sent to ${unitLabel}${stoppedExisting ? " after stopping the previous dry" : ""}, but the printer did not reply within ${Math.round(this.dryingTiming.replyTimeoutMs / 1000)} s. Check get_printer_status (ams[].dry_time / dry_setting) to confirm.`,
+      action: "start",
+      ams_id: normalizedAmsId,
+      restarted: stoppedExisting,
+      payload,
+      steps,
+    };
+  }
+
+  /** Monotonic sequence ids so the printer's reply can be matched to the command. */
+  private sequenceCounter = Math.floor(Date.now() / 1000) % 100000;
+  private nextSequenceId(): string {
+    this.sequenceCounter = (this.sequenceCounter + 1) % 1_000_000_000;
+    return String(this.sequenceCounter);
+  }
+
+  /** Timings for the drying flow; tests shrink these. */
+  dryingTiming = {
+    replyTimeoutMs: 6000,
+    statusTimeoutMs: 4000,
+    stopWaitMs: 90000,
+    verifyStopMs: 8000,
+    pollIntervalMs: 3000,
+  };
+
+  /**
+   * Publish an ams_filament_drying command and wait for the printer's echo
+   * (print.command "ams_filament_drying", or any print message carrying our
+   * sequence_id and a result). Returns null if no reply arrived in time.
+   */
+  private async sendDryingCommand(
+    printer: any,
+    payload: Record<string, unknown>
+  ): Promise<DryingReply | null> {
+    const seq = String(payload.sequence_id);
+    const amsId = Number(payload.ams_id);
+    const canListen = typeof printer?.on === "function";
+    let handler: ((topic: string, raw: Buffer | string) => void) | null = null;
+    const replyPromise = new Promise<DryingReply | null>((resolve) => {
+      if (!canListen) {
+        resolve(null);
+        return;
+      }
+      const timer = setTimeout(() => resolve(null), this.dryingTiming.replyTimeoutMs);
+      handler = (_topic, raw) => {
+        const msg = parseRawPrint(raw);
+        if (!msg || msg.result === undefined) return;
+        const seqMatch = msg.sequence_id !== undefined && String(msg.sequence_id) === seq;
+        const cmdMatch =
+          msg.command === "ams_filament_drying" &&
+          (msg.ams_id === undefined || Number(msg.ams_id) === amsId);
+        if (!seqMatch && !cmdMatch) return;
+        clearTimeout(timer);
+        const errRaw = msg.err_code ?? msg.error_code ?? 0;
+        resolve({
+          result: String(msg.result).toLowerCase() === "success" ? "success" : String(msg.result).toLowerCase() === "fail" ? "fail" : String(msg.result),
+          errCode: Number(errRaw) || 0,
+          reason: msg.reason !== undefined ? String(msg.reason) : undefined,
+        });
+      };
+      printer.on("rawMessage", handler);
+    });
+    try {
+      await printer.publish({ print: payload });
+      return await replyPromise;
+    } finally {
+      if (handler && canListen) {
+        (printer.removeListener ?? printer.off)?.call(printer, "rawMessage", handler);
+      }
+    }
+  }
+
+  /**
+   * Ask for a full status push and return the unit's remaining drying
+   * minutes (ams[].dry_time). Falls back to the cached report; null if the
+   * unit's drying state is unknown.
+   */
+  private async readAmsDryingRemaining(
+    printer: any,
+    host: string,
+    serial: string,
+    token: string,
+    amsId: number,
+    timeoutMs: number
+  ): Promise<number | null> {
+    let handler: ((topic: string, raw: Buffer | string) => void) | null = null;
+    const canListen = typeof printer?.on === "function";
+    const fresh = new Promise<number | null>((resolve) => {
+      if (!canListen) {
+        resolve(null);
+        return;
+      }
+      const timer = setTimeout(() => resolve(null), timeoutMs);
+      handler = (_topic, raw) => {
+        const remaining = amsDryingRemaining(findAmsUnit(parseRawPrint(raw), amsId));
+        if (remaining === null) return;
+        clearTimeout(timer);
+        resolve(remaining);
+      };
+      printer.on("rawMessage", handler);
+    });
+    try {
+      try {
+        await printer.publish({ pushing: { sequence_id: this.nextSequenceId(), command: "pushall", version: 1, push_target: 1 } });
+      } catch {
+        // fall back to whatever arrives / the cache
+      }
+      const value = await fresh;
+      if (value !== null) return value;
+    } finally {
+      if (handler && canListen) {
+        (printer.removeListener ?? printer.off)?.call(printer, "rawMessage", handler);
+      }
+    }
+    return amsDryingRemaining(findAmsUnit(this.printerStore.getCachedReport(host, serial, token), amsId));
+  }
+
+  /** Poll until the unit reports dry_time 0, or the deadline passes. Returns the last reading. */
+  private async waitForDryingToEnd(
+    printer: any,
+    host: string,
+    serial: string,
+    token: string,
+    amsId: number,
+    maxWaitMs: number
+  ): Promise<number | null> {
+    const deadline = Date.now() + maxWaitMs;
+    let last: number | null = null;
+    while (true) {
+      const budget = Math.max(1, Math.min(this.dryingTiming.statusTimeoutMs, deadline - Date.now()));
+      last = await this.readAmsDryingRemaining(printer, host, serial, token, amsId, budget);
+      if (last === 0) return 0;
+      if (Date.now() + this.dryingTiming.pollIntervalMs >= deadline) return last;
+      await sleep(this.dryingTiming.pollIntervalMs);
+    }
   }
 
   async skipObjects(
