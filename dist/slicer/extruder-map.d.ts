@@ -44,5 +44,7 @@ export type SupportMode = 'none' | 'normal' | 'tree';
 export declare function parseSupportMode(value: unknown): SupportMode | null;
 /** Process-config keys BambuStudio uses for supports (values are strings in profile JSON). */
 export declare function supportOverrides(mode: SupportMode, buildPlateOnly?: boolean): Record<string, string>;
+/** Process-config keys for wall count and infill (values are strings in profile JSON). */
+export declare function strengthOverrides(walls?: number, infill?: number): Record<string, string>;
 /** Extra hint appended to a slicer failure message, keyed by BambuStudio return code. */
 export declare function slicerReturnCodeHint(returnCode: unknown): string | null;

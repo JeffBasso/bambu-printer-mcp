@@ -50,6 +50,8 @@ export interface BambuSliceOptions {
     filamentMapMode?: string;
     supports?: SupportMode;
     supportsBuildPlateOnly?: boolean;
+    walls?: number;
+    infill?: number;
     nozzleVolumeType?: string;
 }
 export declare class STLManipulator extends EventEmitter {

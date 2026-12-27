@@ -9,7 +9,7 @@ import { EventEmitter } from 'events';
 import * as crypto from 'crypto';
 import { execFile } from 'child_process';
 import { flattenForCli, detectProfilesRoot } from '../slicer/profile-flatten.js';
-import { supportOverrides, slicerReturnCodeHint } from '../slicer/extruder-map.js';
+import { supportOverrides, strengthOverrides, slicerReturnCodeHint } from '../slicer/extruder-map.js';
 import { findVendorRoots, profilesRootCandidates } from '../slicer/profile-paths.js';
 const readFileAsync = promisify(fs.readFile);
 const writeFileAsync = promisify(fs.writeFile);
@@ -305,24 +305,29 @@ export class STLManipulator extends EventEmitter {
      * Writes a temp copy so shipped profiles are never modified.
      */
     applyProcessOverrides(bundle, bambuOptions) {
-        if (!bambuOptions?.supports && bambuOptions?.supportsBuildPlateOnly === undefined)
+        const hasSupport = Boolean(bambuOptions?.supports) || bambuOptions?.supportsBuildPlateOnly !== undefined;
+        const hasStrength = bambuOptions?.walls !== undefined || bambuOptions?.infill !== undefined;
+        if (!hasSupport && !hasStrength)
             return bundle;
         if (!bundle.settingsArg) {
-            throw new Error('supports was set but no process profile is loaded, so it cannot be applied.');
+            throw new Error('supports/walls/infill were set but no process profile is loaded, so they cannot be applied.');
         }
         const parts = bundle.settingsArg.split(';').filter(Boolean);
         if (parts.length < 2) {
-            throw new Error('supports was set but the settings bundle has no process profile.');
+            throw new Error('supports/walls/infill were set but the settings bundle has no process profile.');
         }
         const processPath = parts[1];
         const data = JSON.parse(fs.readFileSync(processPath, 'utf8'));
-        const overrides = supportOverrides(bambuOptions.supports ?? 'tree', bambuOptions.supportsBuildPlateOnly);
-        if (!bambuOptions.supports) {
-            // Only build-plate-only was given: leave the profile's support on/off and type alone.
-            delete overrides.enable_support;
-            delete overrides.support_type;
+        if (hasSupport) {
+            const overrides = supportOverrides(bambuOptions.supports ?? 'tree', bambuOptions.supportsBuildPlateOnly);
+            if (!bambuOptions.supports) {
+                // Only build-plate-only was given: leave the profile's support on/off and type alone.
+                delete overrides.enable_support;
+                delete overrides.support_type;
+            }
+            Object.assign(data, overrides);
         }
-        Object.assign(data, overrides);
+        Object.assign(data, strengthOverrides(bambuOptions.walls, bambuOptions.infill));
         const outPath = path.join(this.tempDir, `process_override_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.json`);
         fs.writeFileSync(outPath, JSON.stringify(data, null, 4));
         parts[1] = outPath;
