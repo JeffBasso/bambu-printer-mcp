@@ -117,11 +117,28 @@ export function supportOverrides(
   return out;
 }
 
+/** Process-config keys for wall count and infill (values are strings in profile JSON). */
+export function strengthOverrides(walls?: number, infill?: number): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (walls !== undefined) {
+    if (!Number.isInteger(walls) || walls < 1 || walls > 20) throw new Error(`walls must be a whole number 1-20; got ${walls}`);
+    out.wall_loops = String(walls);
+  }
+  if (infill !== undefined) {
+    if (!Number.isFinite(infill) || infill < 0 || infill > 100) throw new Error(`infill must be 0-100 (percent); got ${infill}`);
+    out.sparse_infill_density = `${infill}%`;
+  }
+  return out;
+}
+
 /** Extra hint appended to a slicer failure message, keyed by BambuStudio return code. */
 export function slicerReturnCodeHint(returnCode: unknown): string | null {
   const code = Number(returnCode);
   if (code === -6) {
     return 'Hint: the input 3MF is not one BambuStudio wrote (hand-assembled or edited XML is not parsable). Slice the STLs directly (pass extra_stl_paths for more parts on one plate) so the slicer builds the project itself.';
+  }
+  if (code === -50) {
+    return 'Hint: -50 means no object sits fully inside the build volume as clipped to its nozzle\'s reach. On H2C/H2D the right nozzle reaches x 25-330 and the left x 0-325, and a keep-out zone sits at the back middle (x 145-251, y 310-326). The CLI always auto-arranges STLs unless --arrange 0, and its arrange ignores the nozzle area, so long parts land outside it. slice_stl now retries with the part placed explicitly (auto_place).';
   }
   if (code === -66) {
     return 'Hint: on dual-nozzle printers each filament must map to a nozzle that can reach the part. Pass extruder (left/right) or filament_map, or rotate the part so it fits the 300 mm band both nozzles reach.';

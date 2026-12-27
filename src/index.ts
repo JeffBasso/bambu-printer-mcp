@@ -30,9 +30,9 @@ import {
   normalizeFilamentMap,
   buildFilamentMap,
   countLoadFilaments,
-  chooseAutoRotate,
   parseSupportMode,
 } from "./slicer/extruder-map.js";
+import { H2_BED, planPlacement, isNoObjectInsideError } from "./slicer/placement.js";
 import { parseNozzleInventory, parseNozzleVolumeType, checkNozzleChoice } from "./slicer/nozzles.js";
 import { openInSlicer } from "./slicer/open-in-slicer.js";
 
@@ -948,6 +948,11 @@ class BambuPrinterMCPServer {
     if (args?.supports_build_plate_only !== undefined) {
       options.supportsBuildPlateOnly = Boolean(args.supports_build_plate_only);
     }
+    if (args?.walls !== undefined) options.walls = Number(args.walls);
+    if (args?.infill !== undefined) options.infill = Number(String(args.infill).replace('%', ''));
+    if (options.walls !== undefined || options.infill !== undefined) {
+      notes.push(`Process override: ${options.walls !== undefined ? `${options.walls} walls` : ''}${options.walls !== undefined && options.infill !== undefined ? ', ' : ''}${options.infill !== undefined ? `${options.infill}% infill` : ''}.`);
+    }
 
     let extruder: 1 | 2 | null = null;
     if (args?.filament_map) {
@@ -988,29 +993,59 @@ class BambuPrinterMCPServer {
       }
     }
 
-    // A long single STL on an H2 bed: turn it to run front to back so both
-    // nozzles can reach it, unless the caller set a rotation.
-    if (
-      isMultiExtruderModel(sliceModel) &&
-      options.rotate === undefined &&
-      !options.extraInputs &&
-      typeof args?.stl_path === "string" &&
-      args.stl_path.toLowerCase().endsWith(".stl") &&
-      args?.auto_rotate !== false
-    ) {
-      try {
-        const info = await this.stlManipulator.getSTLInfo(String(args.stl_path));
-        const dims: any = info.boundingBox.dimensions;
-        const turn = chooseAutoRotate({ x: Number(dims.x), y: Number(dims.y) });
-        if (turn) {
-          options.rotate = turn;
-          notes.push(`Rotated ${turn} degrees so the ${Math.round(Number(dims.x))} mm side runs front to back, inside the band both nozzles reach.`);
-        }
-      } catch (err) {
-        console.warn("auto_rotate: could not read STL size:", err);
-      }
-    }
+    // No blind --rotate here: the slicer's own arrange gets the first try, and
+    // sliceWithH2Placement() places the part itself if that returns -50.
     return notes;
+  }
+
+  /**
+   * Slice; on H2 dual-nozzle printers, recover from BambuStudio's -50 ("no
+   * object fully inside") by placing a single STL inside the chosen nozzle's
+   * reach ourselves (Z rotation only, long side front to back first, clear of
+   * the keep-out zone) and slicing again with --arrange 0.
+   */
+  private async sliceWithH2Placement(
+    args: any,
+    sliceModel: string,
+    options: BambuSliceOptions,
+    notes: string[],
+    run: (stlPath: string, opts: BambuSliceOptions) => Promise<string>
+  ): Promise<string> {
+    const stlPath = String(args.stl_path);
+    const eligible =
+      isMultiExtruderModel(sliceModel) &&
+      stlPath.toLowerCase().endsWith(".stl") &&
+      !options.extraInputs &&
+      options.rotate === undefined &&
+      args?.auto_place !== false &&
+      args?.auto_rotate !== false;
+    try {
+      return await run(stlPath, options);
+    } catch (err: any) {
+      const msg = String(err?.message || err);
+      if (!eligible || !isNoObjectInsideError(msg)) throw err;
+      const extruder: 1 | 2 = String(options.filamentMap || "2").split(",")[0].trim() === "1" ? 1 : 2;
+      const side = extruder === 1 ? "left" : "right";
+      const bed = H2_BED[sliceModel.toLowerCase()] ?? H2_BED.h2c;
+      const info = await this.stlManipulator.getSTLInfo(stlPath);
+      const bb: any = info.boundingBox;
+      const plan = planPlacement(
+        { minX: Number(bb.min.x), maxX: Number(bb.max.x), minY: Number(bb.min.y), maxY: Number(bb.max.y) },
+        bed.extruderAreas[extruder - 1],
+        bed.exclude
+      );
+      if (!plan) {
+        throw new Error(`${msg}\nAlso tried placing it inside the ${side} nozzle's area: the part is too big for it either way round.`);
+      }
+      let placed = stlPath;
+      if (plan.rotateZ) placed = await this.stlManipulator.rotateSTL(placed, [0, 0, plan.rotateZ]);
+      placed = await this.stlManipulator.translateSTL(placed, [plan.dx, plan.dy, -Number(bb.min.z)]);
+      const f = plan.footprint;
+      notes.push(
+        `The slicer's auto-arrange left the part outside the ${side} nozzle's reach (-50), so it was placed explicitly${plan.rotateZ ? ", turned 90° to run front to back," : ""} at x ${f.minX.toFixed(1)}-${f.maxX.toFixed(1)}, y ${f.minY.toFixed(1)}-${f.maxY.toFixed(1)} mm and sliced with --arrange 0.`
+      );
+      return await run(placed, { ...options, arrange: false, rotate: undefined });
+    }
   }
 
   private async getResolvedPrinterFilamentInventory(
@@ -1589,7 +1624,10 @@ class BambuPrinterMCPServer {
                 extruder: { type: "string", description: "Dual-nozzle printers (H2D/H2C): which nozzle prints, left/right or 1/2. Default: the nozzle that the selected AMS feeds, else right." },
                 filament_map: { type: "string", description: "Dual-nozzle printers: explicit extruder per filament, e.g. '2' or '1,2' (1 = left, 2 = right). Sent as --filament-map-mode Manual --filament-map." },
                 nozzle_volume_type: { type: "string", enum: ["standard", "high_flow"], description: "Flow type of the nozzle to slice for. Checked against the printer's installed nozzles (including the H2C rack)." },
-                auto_rotate: { type: "boolean", description: "H2 printers: turn a single STL a quarter turn when its long side is too long for the band both nozzles reach (default true)." }
+                auto_place: { type: "boolean", description: "H2C/H2D: if the slicer's own arrange leaves a single STL outside the chosen nozzle's reach (error -50), place it explicitly inside that nozzle's area (Z rotation only, long side front to back first, clear of the back keep-out zone) and retry with --arrange 0 (default true)." },
+                auto_rotate: { type: "boolean", description: "Deprecated alias: false disables auto_place." },
+                walls: { type: "number", description: "Wall loops for this slice. STLs carry no per-part settings, so without this the preset's value (2) applies." },
+                infill: { type: "number", description: "Sparse infill percent for this slice (0-100). Without it the preset's value (15%) applies." }
               },
               required: ["stl_path", "template_name", "bambu_model"]
             }
@@ -1648,7 +1686,10 @@ class BambuPrinterMCPServer {
                 extruder: { type: "string", description: "Dual-nozzle printers (H2D/H2C): which nozzle prints, left/right or 1/2. Default: the nozzle that the selected AMS feeds, else right." },
                 filament_map: { type: "string", description: "Dual-nozzle printers: explicit extruder per filament, e.g. '2' or '1,2' (1 = left, 2 = right). Sent as --filament-map-mode Manual --filament-map." },
                 nozzle_volume_type: { type: "string", enum: ["standard", "high_flow"], description: "Flow type of the nozzle to slice for. Checked against the printer's installed nozzles (including the H2C rack)." },
-                auto_rotate: { type: "boolean", description: "H2 printers: turn a single STL a quarter turn when its long side is too long for the band both nozzles reach (default true)." }
+                auto_place: { type: "boolean", description: "H2C/H2D: if the slicer's own arrange leaves a single STL outside the chosen nozzle's reach (error -50), place it explicitly inside that nozzle's area (Z rotation only, long side front to back first, clear of the back keep-out zone) and retry with --arrange 0 (default true)." },
+                auto_rotate: { type: "boolean", description: "Deprecated alias: false disables auto_place." },
+                walls: { type: "number", description: "Wall loops for this slice. STLs carry no per-part settings, so without this the preset's value (2) applies." },
+                infill: { type: "number", description: "Sparse infill percent for this slice (0-100). Without it the preset's value (15%) applies." }
               },
               required: ["stl_path", "bambu_model"]
             }
@@ -2511,12 +2552,8 @@ class BambuPrinterMCPServer {
             }
 
             const sliceNotes = await this.applySliceExtras(args, sliceModel, nozzleDiam, sliceBambuOptions, liveExtruder, liveFilamentType, { host, serial: bambuSerial, token: bambuToken });
-            result = await this.stlManipulator.sliceSTL(
-              String(args.stl_path), slicerType, slicerPath,
-              activeSlicerProfile,
-              undefined,
-              printerPreset,
-              sliceBambuOptions
+            result = await this.sliceWithH2Placement(args, sliceModel, sliceBambuOptions, sliceNotes, (p, o) =>
+              this.stlManipulator.sliceSTL(p, slicerType, slicerPath, activeSlicerProfile, undefined, printerPreset, o)
             );
             if (sliceNotes.length > 0) result = { sliced_file: result, notes: sliceNotes };
             break;

@@ -31,6 +31,17 @@
 - Uses `basic-ftp` directly (not bambu-js) for uploads to avoid double-path bug.
 - Uses `bambu-node` directly for MQTT project_file command (not bambu-js) for correct AMS mapping.
 
+## Slicing notes
+
+- BambuStudio's CLI doesn't resolve `inherits`; profiles are flattened before `--load-settings` (`BAMBU_CLI_FLATTEN`, default on). Flattening keeps `extruder_printable_area` and `wrapping_exclude_area`.
+- Profiles are found from `BAMBU_PROFILES_ROOT`, then next to `SLICER_PATH`, then per-OS installs. Never hard-code Mac paths.
+- H2C/H2D are dual-nozzle: right nozzle x 25–330, left x 0–325, y 0–320, keep-out at x 145–251, y 310–326. Always send `--filament-map-mode Manual --filament-map` (else -66).
+- -50 = no object fully inside the build volume clipped to its nozzle's area. The CLI force-arranges STLs unless `--arrange 0`, and its arrange ignores the nozzle area, so long parts fail. `sliceWithH2Placement` lets the slicer try first, then places the part itself (Z rotation only, inside the chosen nozzle's area, clear of the keep-out) and retries with `--arrange 0`. Don't add a blind `--rotate`.
+- Stay on the nozzle that holds the loaded filament; don't switch heads to make a part fit.
+- Slice STLs only; the CLI can't parse hand-built 3MFs (-6). Multi-part plates come from `extra_stl_paths`.
+- STLs carry no per-part settings: pass `walls`/`infill` (patched into a temp copy of the process profile) or the preset's 2 walls / 15% apply.
+- After slicing, `open_in_slicer` shows the result in the GUI; never print without an explicit go-ahead.
+
 ## Safety
 
 - `BAMBU_MODEL` is required for any print operation. The server uses MCP elicitation to ask if missing.

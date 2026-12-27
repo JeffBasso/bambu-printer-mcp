@@ -20,12 +20,24 @@ A checklist for every print sent through the `bambu-printer` MCP tools. Work thr
 - Never hand-assemble a 3MF or edit its XML. Bambu Studio can't parse hand-built projects (result code -6). Every plate is built by the slicer from STLs.
 - Export each printed part as an STL with its print orientation already baked in (face down as in step 2).
 - One plate per print run: slice the plate's first STL with `slice_stl` and pass the rest in `extra_stl_paths`. The slicer arranges them (`arrange` defaults to true) and writes a real Bambu Studio project. Biggest or riskiest parts first; parts that depend on a measurement (for example the real size of a bought latch) last.
-- Keep everything inside the bed. On the H2C/H2D the two nozzles each reach only part of the bed (left x 0–325, right x 25–330, y 0–320), so the band both reach is 300 mm wide. A single STL longer than 300 mm is turned a quarter turn automatically (`auto_rotate`, on by default) so it runs front to back.
+- Keep everything inside the bed, and see "H2C/H2D dual-nozzle layout" below.
 - Flag any part too big for the bed instead of scaling it.
+
+### H2C/H2D dual-nozzle layout
+- Each nozzle reaches only part of the bed. Right nozzle (fed by AMS 0): x 25–330. Left nozzle (fed by the AMS HT): x 0–325. Both: y 0–320. The strip both reach is 300 mm wide. There's also a keep-out zone at the back middle, x 145–251, y 310–326 (`wrapping_exclude_area`).
+- Stay on the nozzle that holds the loaded filament. Don't switch heads to make a part fit.
+- Lay long parts front to back (along Y). The full 320 mm depth is reachable, the width isn't. Keep them clear of the back keep-out zone (y under 310 in the middle).
+- Let the slicer try first: `slice_stl` runs Bambu Studio's own arrange. If that returns -50, `auto_place` (on by default) places the part itself, Z rotation only, never off its print face, inside the chosen nozzle's area and clear of the keep-out, then slices again with `--arrange 0`. The notes say where it went.
+- What -50 means: "One of the plate is empty or has no object fully inside it": no object is fully inside the build volume clipped to its nozzle's reach. The CLI always auto-arranges STLs unless `--arrange 0`, and that arrange ignores the per-nozzle area, so a long part (the 305 mm IH454 base) lands half a millimetre outside it. The GUI places it fine, which is why it "fits" there.
+- If you place a part yourself, bake the position into the STL and pass `arrange: false`.
+- Flattening: the server flattens the machine/process/filament JSONs (they use `inherits`), which keeps `extruder_printable_area` and the keep-out zone. Leave `BAMBU_CLI_FLATTEN` on.
+- A single filament never builds a prime tower, so it doesn't take bed space here; with two filaments on different nozzles, leave room for it.
+- Slice STLs only, never a hand-built 3MF (-6).
 
 ## 4. Supports
 - Look for overhangs steeper than about 50° from vertical and for long unsupported bridges.
-- Add supports only where needed, with the `supports` option (`none` / `normal` / `tree`) and `supports_build_plate_only`. Use tree supports, from the build plate only when that's possible.
+- Add supports only where needed, with the `supports` option (`none` / `normal` / `tree`) and `supports_build_plate_only`. Use tree supports, from the build plate only when that's possible. That's the right setting for small ledges like the hinge bosses on the IH454 base's front edge.
+- Design out big support jobs instead: a flat bottom face prints with no supports, so features sticking out below the print face (like locating collars) are better made as separate pieces.
 - Keep supports off sealing faces, gasket grooves, mating faces and seats (the surfaces that must stay clean to fit or seal).
 - List which parts got supports and where.
 
@@ -39,6 +51,7 @@ A checklist for every print sent through the `bambu-printer` MCP tools. Work thr
 - Printer profile: the real model, for example "Bambu Lab H2C 0.4 nozzle". Set `BAMBU_MODEL` to match, and don't let the profile fall back to another printer.
 - Filament profile: the loaded material, for example "Bambu PETG Basic @BBL H2C". Process: 0.20 mm Standard unless the part needs otherwise.
 - Check the bed plate type in the slice against the plate actually on the printer.
+- Walls and infill: an STL carries no per-part settings, so the slice uses the preset's 2 walls and 15% infill unless you pass `walls` and `infill`. Pass the part's own values (for example `walls: 4, infill: 40` for the IH454 structural parts).
 
 ## 7. Pre-flight checks on the printer
 - `get_printer_status`: the printer is idle (no job running), there are no HMS errors, and nothing it reports conflicts with the slice.

@@ -3,6 +3,14 @@
 ## Unreleased
 
 ### Fixed
+- **Long parts on H2C/H2D no longer fail with -50 ("no object fully inside").** The CLI force-arranges every STL unless `--arrange 0`, and its arrange ignores each nozzle's reachable area, so a 305 mm part landed just outside the right nozzle's x 25–330 strip. `slice_stl` now lets the slicer's own arrange try first and, on -50, places a single STL itself (Z rotation only; drawn orientation if it fits, else a quarter turn front to back), inside the chosen nozzle's area and clear of the back keep-out zone (x 145–251, y 310–326), then retries with `--arrange 0` (`auto_place`, default on). The blind `--rotate 90` (`auto_rotate`) is gone; `auto_rotate: false` still disables auto placement. Verified live on an H2C with the IH454 base.
+- -50 failures now carry a hint explaining the per-nozzle areas.
+
+### Added
+- **`walls` and `infill` on the slice tools.** STLs carry no per-part settings, so slices used the preset's 2 walls / 15% infill; these patch `wall_loops` and `sparse_infill_density` into the temp process profile.
+- `skills/bambu-print-prep`: an H2C/H2D dual-nozzle layout section (nozzle areas, keep-out zone, -50, slicer-first then explicit placement, stay on the loaded nozzle), walls/infill, and designing out big support jobs. `CLAUDE.md` gains "Slicing notes".
+
+### Fixed (1.1.3)
 - **H2C/H2D slicing no longer fails with -66 ("Some filaments cannot be mapped to correct extruders").** `slice_stl` and `slice_with_template` now send `--filament-map-mode Manual --filament-map …` on dual-nozzle printers, mapping each filament to the nozzle its AMS feeds (decoded from the AMS `info` bits like ha-bambulab: 0 = right, 1 = left), else the right nozzle. Override with the new `extruder` or `filament_map` params. Inventory trays and the recommended tray now carry `extruder`.
 - **Profile flattening is on by default for BambuStudio.** The CLI doesn't resolve `inherits`, so leaf JSONs lost machine and extruder data. Set `BAMBU_CLI_FLATTEN=false` to opt out.
 - **Long parts on H2 beds are turned to fit.** A single STL longer than the 300 mm band both nozzles reach is rotated 90° (`auto_rotate`, default on) so it runs front to back.
