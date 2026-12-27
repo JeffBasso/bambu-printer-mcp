@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import os from "node:os";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
@@ -15,7 +16,8 @@ dotenv.config();
 const DEFAULT_HOST = process.env.BAMBU_PRINTER_HOST || process.env.PRINTER_HOST || "localhost";
 const DEFAULT_BAMBU_SERIAL = process.env.BAMBU_PRINTER_SERIAL || process.env.BAMBU_SERIAL || "";
 const DEFAULT_BAMBU_TOKEN = process.env.BAMBU_PRINTER_ACCESS_TOKEN || process.env.BAMBU_TOKEN || "";
-const TEMP_DIR = process.env.TEMP_DIR || path.join(process.cwd(), "temp");
+// Default to the OS temp dir: the MCP host may launch us with cwd = C:\\Windows\\System32 (not writable).
+const TEMP_DIR = process.env.TEMP_DIR || path.join(os.tmpdir(), "bambu-printer-mcp");
 // Printer model and bed type
 const DEFAULT_BAMBU_MODEL = process.env.BAMBU_PRINTER_MODEL?.trim().toLowerCase() ||
     process.env.BAMBU_MODEL?.trim().toLowerCase() ||
@@ -1440,7 +1442,7 @@ class BambuPrinterMCPServer {
                     },
                     {
                         name: "set_ams_drying",
-                        description: "Start or stop the AMS filament drying cycle. Available on AMS units with heating capability (AMS Pro / AMS-HT). Sends an ams_control MQTT command to the printer.",
+                        description: "Start or stop the AMS filament drying cycle on an AMS 2 Pro (ams_id 0-3, 45-65 C) or AMS HT (ams_id 128-135, 45-85 C; the first HT is usually 128). Sends the same ams_filament_drying MQTT command as the Bambu app. Requires LAN-only + Developer Mode. Confirm with get_printer_status (ams[].dry_time / dry_setting).",
                         inputSchema: {
                             type: "object",
                             properties: {
@@ -1451,7 +1453,23 @@ class BambuPrinterMCPServer {
                                 },
                                 ams_id: {
                                     type: "number",
-                                    description: "AMS unit index from 0 to 3"
+                                    description: "AMS unit id: 0-3 for AMS / AMS 2 Pro, 128-135 for AMS HT (as reported in get_printer_status ams[].id)"
+                                },
+                                temp_c: {
+                                    type: "number",
+                                    description: "Drying temperature in C. Required for start. 45-85 for AMS HT, 45-65 for AMS 2 Pro."
+                                },
+                                hours: {
+                                    type: "number",
+                                    description: "Drying time in hours, 1-24 (default 8)."
+                                },
+                                filament: {
+                                    type: "string",
+                                    description: "Optional filament type label (e.g. PPA-CF). Sent only if given."
+                                },
+                                rotate_tray: {
+                                    type: "boolean",
+                                    description: "Rotate the spool while drying (default false)."
                                 },
                                 host: { type: "string", description: "Hostname or IP of the printer (default: value from env)" },
                                 bambu_serial: { type: "string", description: "Serial number (default: value from env)" },
@@ -1758,7 +1776,12 @@ class BambuPrinterMCPServer {
                         if (!args?.action || args?.ams_id === undefined) {
                             throw new Error("Missing required parameters: action and ams_id");
                         }
-                        result = await this.bambu.setAmsDrying(host, bambuSerial, bambuToken, String(args.action), Number(args.ams_id));
+                        result = await this.bambu.setAmsDrying(host, bambuSerial, bambuToken, String(args.action), Number(args.ams_id), {
+                            tempC: args.temp_c === undefined ? undefined : Number(args.temp_c),
+                            hours: args.hours === undefined ? undefined : Number(args.hours),
+                            filament: args.filament === undefined ? undefined : String(args.filament),
+                            rotateTray: args.rotate_tray === true || args.rotate_tray === "true",
+                        });
                         break;
                     case "extend_stl_base":
                         if (!args?.stl_path || args?.extension_height === undefined) {

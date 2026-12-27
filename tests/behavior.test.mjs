@@ -758,21 +758,37 @@ test("set_ams_drying rejects invalid ams_id values", async () => {
     publish: async () => {},
   });
 
+  for (const bad of [-1, 4, 127, 136, -999]) {
+    await assert.rejects(
+      bambu.setAmsDrying("127.0.0.1", "SERIAL", "TOKEN", "start", bad, { tempC: 50 }),
+      /ams_id must be 0-3 .* or 128-135/i
+    );
+  }
+});
+
+test("set_ams_drying enforces temperature and hours limits", async () => {
+  const bambu = new BambuImplementation();
+  bambu.getPrinter = async () => ({ publish: async () => {} });
+
   await assert.rejects(
-    bambu.setAmsDrying("127.0.0.1", "SERIAL", "TOKEN", "start", -1),
-    /must be an integer from 0 to 3/i
+    bambu.setAmsDrying("127.0.0.1", "SERIAL", "TOKEN", "start", 128, {}),
+    /temp_c is required/i
   );
   await assert.rejects(
-    bambu.setAmsDrying("127.0.0.1", "SERIAL", "TOKEN", "start", 4),
-    /must be an integer from 0 to 3/i
+    bambu.setAmsDrying("127.0.0.1", "SERIAL", "TOKEN", "start", 128, { tempC: 90 }),
+    /between 45 and 85/i
   );
   await assert.rejects(
-    bambu.setAmsDrying("127.0.0.1", "SERIAL", "TOKEN", "start", -999),
-    /must be an integer from 0 to 3/i
+    bambu.setAmsDrying("127.0.0.1", "SERIAL", "TOKEN", "start", 0, { tempC: 70 }),
+    /between 45 and 65/i
+  );
+  await assert.rejects(
+    bambu.setAmsDrying("127.0.0.1", "SERIAL", "TOKEN", "start", 128, { tempC: 80, hours: 25 }),
+    /hours must be/i
   );
 });
 
-test("set_ams_drying sends correct MQTT command for start", async () => {
+test("set_ams_drying sends ams_filament_drying for start on an AMS HT", async () => {
   const bambu = new BambuImplementation();
   let publishPayload = null;
   bambu.getPrinter = async () => ({
@@ -781,23 +797,33 @@ test("set_ams_drying sends correct MQTT command for start", async () => {
     },
   });
 
-  const result = await bambu.setAmsDrying("127.0.0.1", "SERIAL", "TOKEN", "start", 1);
+  const result = await bambu.setAmsDrying("127.0.0.1", "SERIAL", "TOKEN", "start", 128, {
+    tempC: 80,
+    hours: 8,
+    filament: "PPA-CF",
+  });
 
   assert.deepEqual(publishPayload, {
     print: {
-      command: "ams_control",
-      ams_id: 1,
-      param: "start_drying",
       sequence_id: "0",
+      ams_id: 128,
+      command: "ams_filament_drying",
+      cooling_temp: 45,
+      duration: 8,
+      humidity: 0,
+      mode: 1,
+      rotate_tray: false,
+      temp: 80,
+      filament: "PPA-CF",
     },
   });
   assert.equal(result.status, "success");
   assert.equal(result.action, "start");
-  assert.equal(result.ams_id, 1);
-  assert.match(result.message, /started.*AMS 1/i);
+  assert.equal(result.ams_id, 128);
+  assert.match(result.message, /started at 80 C for 8 h for AMS 128/i);
 });
 
-test("set_ams_drying sends correct MQTT command for stop", async () => {
+test("set_ams_drying sends ams_filament_drying for stop", async () => {
   const bambu = new BambuImplementation();
   let publishPayload = null;
   bambu.getPrinter = async () => ({
@@ -810,10 +836,15 @@ test("set_ams_drying sends correct MQTT command for stop", async () => {
 
   assert.deepEqual(publishPayload, {
     print: {
-      command: "ams_control",
-      ams_id: 0,
-      param: "stop_drying",
       sequence_id: "0",
+      ams_id: 0,
+      command: "ams_filament_drying",
+      cooling_temp: 40,
+      duration: 0,
+      humidity: 0,
+      mode: 0,
+      rotate_tray: false,
+      temp: 0,
     },
   });
   assert.equal(result.status, "success");

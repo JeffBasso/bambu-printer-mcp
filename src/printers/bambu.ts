@@ -1012,7 +1012,8 @@ export class BambuImplementation {
     serial: string,
     token: string,
     action: string,
-    amsId: number
+    amsId: number,
+    options: { tempC?: number; hours?: number; filament?: string; rotateTray?: boolean } = {}
   ): Promise<any> {
     const printer = await this.getPrinter(host, serial, token);
     const normalizedAction = action.trim().toLowerCase();
@@ -1020,28 +1021,71 @@ export class BambuImplementation {
       throw new Error("AMS drying action must be one of: start, stop.");
     }
 
+    // Regular AMS / AMS 2 Pro report ams_id 0-3; AMS HT units report 128-135.
     const normalizedAmsId = Math.trunc(amsId);
-    if (!Number.isInteger(normalizedAmsId) || normalizedAmsId < 0 || normalizedAmsId > 3) {
-      throw new Error("ams_id must be an integer from 0 to 3.");
+    const isHt = Number.isInteger(normalizedAmsId) && normalizedAmsId >= 128 && normalizedAmsId <= 135;
+    const isFourSlot = Number.isInteger(normalizedAmsId) && normalizedAmsId >= 0 && normalizedAmsId <= 3;
+    if (!isHt && !isFourSlot) {
+      throw new Error("ams_id must be 0-3 (AMS / AMS 2 Pro) or 128-135 (AMS HT).");
     }
 
-    const param = normalizedAction === "start" ? "start_drying" : "stop_drying";
-    await printer.publish({
-      print: {
-        command: "ams_control",
-        ams_id: normalizedAmsId,
-        param,
+    // Payload format as sent by the Bambu UI (see ha-bambulab issue #1448).
+    let payload: Record<string, unknown>;
+    let tempC = 0;
+    let hours = 0;
+    if (normalizedAction === "start") {
+      const maxTemp = isHt ? 85 : 65;
+      if (options.tempC === undefined || !Number.isFinite(Number(options.tempC))) {
+        throw new Error(`temp_c is required to start drying (45-${maxTemp} C for this unit).`);
+      }
+      tempC = Math.round(Number(options.tempC));
+      if (tempC < 45 || tempC > maxTemp) {
+        throw new Error(`temp_c must be between 45 and ${maxTemp} C for ${isHt ? "an AMS HT" : "an AMS 2 Pro"}.`);
+      }
+      hours = options.hours === undefined ? 8 : Math.round(Number(options.hours));
+      if (!Number.isInteger(hours) || hours < 1 || hours > 24) {
+        throw new Error("hours must be an integer from 1 to 24.");
+      }
+      payload = {
         sequence_id: "0",
-      },
-    });
+        ams_id: normalizedAmsId,
+        command: "ams_filament_drying",
+        cooling_temp: 45,
+        duration: hours,
+        humidity: 0,
+        mode: 1,
+        rotate_tray: options.rotateTray === true,
+        temp: tempC,
+      };
+      if (options.filament && String(options.filament).trim()) {
+        payload.filament = String(options.filament).trim();
+      }
+    } else {
+      payload = {
+        sequence_id: "0",
+        ams_id: normalizedAmsId,
+        command: "ams_filament_drying",
+        cooling_temp: 40,
+        duration: 0,
+        humidity: 0,
+        mode: 0,
+        rotate_tray: false,
+        temp: 0,
+      };
+    }
+
+    await printer.publish({ print: payload });
     await sleep(COMMAND_SETTLE_MS);
 
-    const label = normalizedAction === "start" ? "started" : "stopped";
+    const label = normalizedAction === "start"
+      ? `started at ${tempC} C for ${hours} h`
+      : "stopped";
     return {
       status: "success",
-      message: `AMS drying ${label} for AMS ${normalizedAmsId}.`,
+      message: `AMS drying ${label} for AMS ${normalizedAmsId}${isHt ? " (AMS HT)" : ""}. Check get_printer_status (ams[].dry_time / dry_setting) to confirm the printer accepted it.`,
       action: normalizedAction,
       ams_id: normalizedAmsId,
+      payload,
     };
   }
 
@@ -1314,8 +1358,8 @@ export class BambuImplementation {
    *
    * -rtsp_transport tcp avoids UDP NAT/firewall issues. -frames:v 1
    * makes ffmpeg exit as soon as one frame lands. -y overwrites the temp
-   * file. The Bambu printer presents a self-signed cert; ffmpeg's TLS
-   * layer accepts that by default (no host verification).
+   * file. The Bambu printer presents a self-signed cert; FFmpeg 9 verifies
+   * peers by default, so we pass -tls_verify 0 for this input.
    */
   private async fetchRtspCameraFrame(
     host: string,
@@ -1335,7 +1379,11 @@ export class BambuImplementation {
     // 5.x/6.x line; we rely on the outer kill timer instead so we don't
     // have to detect ffmpeg version. -rtsp_transport tcp avoids UDP NAT
     // headaches; -frames:v 1 makes ffmpeg exit on first frame.
-    const args = [
+    // FFmpeg 9 turned TLS peer verification on by default, and the rtsp
+    // demuxer gained its own tls_verify option in 8.0. Bambu printers use a
+    // self-signed cert on the LAN, so turn verification off for this one
+    // input. Older ffmpeg builds without the option are retried without it.
+    const baseArgs = [
       "-rtsp_transport", "tcp",
       "-i", url,
       "-frames:v", "1",
@@ -1346,7 +1394,7 @@ export class BambuImplementation {
       tmpOut,
     ];
 
-    return new Promise((resolve, reject) => {
+    const runOnce = (args: string[]) => new Promise<Buffer>((resolve, reject) => {
       let stderr = "";
       const proc = spawn(bin, args, { stdio: ["ignore", "pipe", "pipe"] });
       const killTimer = setTimeout(() => {
@@ -1359,7 +1407,7 @@ export class BambuImplementation {
         clearTimeout(killTimer);
         if ((err as any).code === "ENOENT") {
           reject(new Error(
-            `camera_snapshot: ffmpeg binary not found at "${bin}". Install with \`brew install ffmpeg\` or pass ffmpegPath.`
+            `camera_snapshot: ffmpeg binary not found at "${bin}". Install ffmpeg (brew install ffmpeg / winget install Gyan.FFmpeg) or pass ffmpegPath.`
           ));
         } else {
           reject(err);
@@ -1389,6 +1437,18 @@ export class BambuImplementation {
         }
       });
     });
+
+    const withNoVerify = ["-tls_verify", "0", ...baseArgs];
+    try {
+      return await runOnce(withNoVerify);
+    } catch (err) {
+      const msg = String((err as Error)?.message ?? err);
+      // ffmpeg < 8.0 has no rtsp tls_verify option (and didn't verify anyway).
+      if (/tls_verify/i.test(msg) && /(not found|unrecognized|invalid)/i.test(msg)) {
+        return await runOnce(baseArgs);
+      }
+      throw err;
+    }
   }
 
   /**

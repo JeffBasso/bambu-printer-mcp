@@ -52,7 +52,12 @@ export declare class BambuImplementation {
         light: string;
         mode: string;
     }>;
-    setAmsDrying(host: string, serial: string, token: string, action: string, amsId: number): Promise<any>;
+    setAmsDrying(host: string, serial: string, token: string, action: string, amsId: number, options?: {
+        tempC?: number;
+        hours?: number;
+        filament?: string;
+        rotateTray?: boolean;
+    }): Promise<any>;
     skipObjects(host: string, serial: string, token: string, objectIds: number[]): Promise<{
         status: string;
         message: string;
@@ -139,8 +144,8 @@ export declare class BambuImplementation {
      *
      * -rtsp_transport tcp avoids UDP NAT/firewall issues. -frames:v 1
      * makes ffmpeg exit as soon as one frame lands. -y overwrites the temp
-     * file. The Bambu printer presents a self-signed cert; ffmpeg's TLS
-     * layer accepts that by default (no host verification).
+     * file. The Bambu printer presents a self-signed cert; FFmpeg 9 verifies
+     * peers by default, so we pass -tls_verify 0 for this input.
      */
     private fetchRtspCameraFrame;
     /**

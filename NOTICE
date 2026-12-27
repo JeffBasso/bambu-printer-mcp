@@ -1,0 +1,3 @@
+
+This is a modified copy of rowbotik/bambu-printer-mcp (https://github.com/rowbotik/bambu-printer-mcp), GPL-2.0.
+Changes by Jeff Basso, 2026-12: H2 camera TLS (-tls_verify 0), AMS HT drying via ams_filament_drying, TEMP_DIR default to OS temp.
