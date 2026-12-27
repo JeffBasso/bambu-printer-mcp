@@ -22,6 +22,18 @@ import { analyze3MFAmsRequirements, analyze3MFPlateObjects, analyzeCollarCharm3M
 import type { ThreeMFAmsRequirements } from "./types.js";
 import { BambuImplementation } from "./printers/bambu.js";
 import { findVendorRoots, defaultSlicerPath } from "./slicer/profile-paths.js";
+import {
+  amsConnectedSide,
+  sideToExtruder,
+  isMultiExtruderModel,
+  parseExtruder,
+  normalizeFilamentMap,
+  buildFilamentMap,
+  countLoadFilaments,
+  chooseAutoRotate,
+  parseSupportMode,
+} from "./slicer/extruder-map.js";
+import { parseNozzleInventory, parseNozzleVolumeType, checkNozzleChoice } from "./slicer/nozzles.js";
 import { openInSlicer } from "./slicer/open-in-slicer.js";
 
 // MCP over stdio uses stdout for protocol messages. Anything printed there
@@ -148,6 +160,7 @@ type PrinterFilamentInventory = {
     match_confidence: "high" | "medium" | "low" | "none";
     display_name: string;
     profile_candidates: string[];
+    extruder: 1 | 2 | null;
   }>;
   recommended: {
     slot: number | null;
@@ -156,6 +169,7 @@ type PrinterFilamentInventory = {
     resolved_profile_path: string | null;
     load_filaments: string | null;
     reason: string;
+    extruder: 1 | 2 | null;
   } | null;
   load_filaments_all: string | null;
 };
@@ -269,6 +283,7 @@ function normalizePrinterFilamentInventory(
     const trayArray = Array.isArray(amsUnit?.tray) ? amsUnit.tray : [];
     for (const [trayIndex, tray] of trayArray.entries()) {
       const amsId = parseIntegerOrNull(amsUnit?.id) ?? amsIndex;
+      const amsSide = amsConnectedSide(amsUnit?.info);
       const trayId = parseIntegerOrNull(tray?.id) ?? trayIndex;
       const slot = amsId !== null && trayId !== null ? amsId * 4 + trayId : null;
       const state = parseIntegerOrNull(tray?.state) ?? 0;
@@ -312,6 +327,7 @@ function normalizePrinterFilamentInventory(
         match_confidence: matchConfidence,
         display_name: displayParts.length > 0 ? displayParts.join(" ") : "empty/unknown",
         profile_candidates: profileResolution.paths,
+        extruder: amsSide ? sideToExtruder(amsSide) : null,
       });
     }
   }
@@ -362,6 +378,7 @@ function normalizePrinterFilamentInventory(
           resolved_profile_path: recommendedTray.resolved_profile_path,
           load_filaments: recommendedTray.resolved_profile_path,
           reason: recommendedReason ?? "resolved slicer profile",
+          extruder: recommendedTray.extruder,
         }
       : null,
     load_filaments_all: allProfilePaths.length > 0 ? allProfilePaths.join(";") : null,
@@ -907,6 +924,95 @@ class BambuPrinterMCPServer {
     }
   }
 
+  /**
+   * Multi-part plates, supports, nozzle choice and dual-nozzle filament
+   * mapping for a slice call. Plates are always built by the slicer from
+   * STL inputs. Returns notes for the caller.
+   */
+  private async applySliceExtras(
+    args: any,
+    sliceModel: string,
+    nozzleDiam: string,
+    options: BambuSliceOptions,
+    liveExtruder: 1 | 2 | null,
+    liveFilamentType: string | null,
+    creds: { host: string; serial?: string; token?: string }
+  ): Promise<string[]> {
+    const notes: string[] = [];
+    if (Array.isArray(args?.extra_stl_paths) && args.extra_stl_paths.length > 0) {
+      options.extraInputs = args.extra_stl_paths.map((p: unknown) => String(p));
+      if (options.arrange === undefined) options.arrange = true;
+    }
+    const supports = parseSupportMode(args?.supports);
+    if (supports) options.supports = supports;
+    if (args?.supports_build_plate_only !== undefined) {
+      options.supportsBuildPlateOnly = Boolean(args.supports_build_plate_only);
+    }
+
+    let extruder: 1 | 2 | null = null;
+    if (args?.filament_map) {
+      options.filamentMap = normalizeFilamentMap(String(args.filament_map));
+    } else if (isMultiExtruderModel(sliceModel)) {
+      const requested = parseExtruder(args?.extruder);
+      if (args?.extruder !== undefined && requested === null) {
+        throw new Error(`extruder must be left, right, 1 or 2; got "${args.extruder}"`);
+      }
+      extruder = requested ?? liveExtruder ?? 2; // 2 = right, the main nozzle
+      const count = Math.max(1, countLoadFilaments(options.loadFilaments));
+      options.filamentMap = buildFilamentMap(count, extruder);
+      notes.push(`Filaments mapped to the ${extruder === 1 ? "left" : "right"} nozzle (--filament-map ${options.filamentMap}).`);
+    }
+
+    // Nozzle choice: validate against what is installed (mounted or rack).
+    const volumeType = parseNozzleVolumeType(args?.nozzle_volume_type);
+    if (volumeType && isMultiExtruderModel(sliceModel)) {
+      const e = extruder ?? 2;
+      options.nozzleVolumeType = e === 1 ? `${volumeType},Standard` : `Standard,${volumeType}`;
+    } else if (volumeType) {
+      options.nozzleVolumeType = volumeType;
+    }
+    if (creds.serial && creds.token && (volumeType || args?.nozzle_diameter)) {
+      try {
+        const st: any = await this.bambu.getStatus(creds.host, creds.serial, creds.token);
+        const nozzles = parseNozzleInventory(st?.raw ?? st);
+        notes.push(
+          ...checkNozzleChoice(nozzles, {
+            diameter: Number(nozzleDiam),
+            flow: volumeType === "High Flow" ? "high_flow" : volumeType === "Standard" ? "standard" : undefined,
+            filamentType: liveFilamentType,
+          })
+        );
+      } catch (err: any) {
+        if (String(err?.message || "").startsWith("No installed nozzle")) throw err;
+        console.warn("nozzle check skipped:", err);
+      }
+    }
+
+    // A long single STL on an H2 bed: turn it to run front to back so both
+    // nozzles can reach it, unless the caller set a rotation.
+    if (
+      isMultiExtruderModel(sliceModel) &&
+      options.rotate === undefined &&
+      !options.extraInputs &&
+      typeof args?.stl_path === "string" &&
+      args.stl_path.toLowerCase().endsWith(".stl") &&
+      args?.auto_rotate !== false
+    ) {
+      try {
+        const info = await this.stlManipulator.getSTLInfo(String(args.stl_path));
+        const dims: any = info.boundingBox.dimensions;
+        const turn = chooseAutoRotate({ x: Number(dims.x), y: Number(dims.y) });
+        if (turn) {
+          options.rotate = turn;
+          notes.push(`Rotated ${turn} degrees so the ${Math.round(Number(dims.x))} mm side runs front to back, inside the band both nozzles reach.`);
+        }
+      } catch (err) {
+        console.warn("auto_rotate: could not read STL size:", err);
+      }
+    }
+    return notes;
+  }
+
   private async getResolvedPrinterFilamentInventory(
     host: string,
     bambuSerial: string,
@@ -1248,6 +1354,18 @@ class BambuPrinterMCPServer {
             }
           },
           {
+            name: "get_nozzles",
+            description: "List the printer's nozzles (H2D/H2C report them; the H2C also has a hotend rack): diameter, flow type (standard / high_flow), material (hardened or stainless steel), wear, whether mounted or in the rack, and the last filament used. Use it to pick nozzle_diameter and nozzle_volume_type before slicing.",
+            inputSchema: {
+              type: "object",
+              properties: {
+                host: { type: "string", description: "Hostname or IP of the printer (default: value from env)" },
+                bambu_serial: { type: "string", description: "Serial number (default: value from env)" },
+                bambu_token: { type: "string", description: "Access token (default: value from env)" }
+              }
+            }
+          },
+          {
             name: "get_printer_filaments",
             description: "Get the live AMS/external filament inventory from the printer over MQTT, including loaded/empty slot summary, resolved slicer profile paths, match confidence, and recommended load_filaments when the printer model is known.",
             inputSchema: {
@@ -1464,7 +1582,14 @@ class BambuPrinterMCPServer {
                 skip_modified_gcodes: { type: "boolean", description: "Ignore stale custom gcodes in the 3MF." },
                 slice_plate: { type: "number", description: "Which plate index to slice. 0 = all plates." },
                 output_dir: { type: "string", description: "Folder to write the sliced 3MF to (default: the server temp folder). Use the person's prints folder so they can open it in Bambu Studio." },
-                output_name: { type: "string", description: "File name for the sliced 3MF (default: <input>_sliced.3mf)." }
+                output_name: { type: "string", description: "File name for the sliced 3MF (default: <input>_sliced.3mf)." },
+                extra_stl_paths: { type: "array", items: { type: "string" }, description: "More STL files to put on the same plate. The slicer arranges them (arrange defaults to true) and writes a real Bambu Studio project, so plates never need hand-built 3MFs. Bake each part's print orientation into its STL." },
+                supports: { type: "string", enum: ["none", "normal", "tree"], description: "Turn supports off, or on as normal or tree supports (overrides the process profile)." },
+                supports_build_plate_only: { type: "boolean", description: "Only grow supports from the build plate, never from the part." },
+                extruder: { type: "string", description: "Dual-nozzle printers (H2D/H2C): which nozzle prints, left/right or 1/2. Default: the nozzle that the selected AMS feeds, else right." },
+                filament_map: { type: "string", description: "Dual-nozzle printers: explicit extruder per filament, e.g. '2' or '1,2' (1 = left, 2 = right). Sent as --filament-map-mode Manual --filament-map." },
+                nozzle_volume_type: { type: "string", enum: ["standard", "high_flow"], description: "Flow type of the nozzle to slice for. Checked against the printer's installed nozzles (including the H2C rack)." },
+                auto_rotate: { type: "boolean", description: "H2 printers: turn a single STL a quarter turn when its long side is too long for the band both nozzles reach (default true)." }
               },
               required: ["stl_path", "template_name", "bambu_model"]
             }
@@ -1516,7 +1641,14 @@ class BambuPrinterMCPServer {
                 skip_modified_gcodes: { type: "boolean", description: "Strip custom start/end gcodes embedded in the 3MF. Recommended for downloaded 3MFs since custom gcodes from other users' profiles may be unsafe for your printer." },
                 slice_plate: { type: "number", description: "Which plate index to slice. 0 = all plates (default). Use 1, 2, etc. to slice only a specific plate in multi-plate 3MF projects." },
                 output_dir: { type: "string", description: "Folder to write the sliced 3MF to (default: the server temp folder). Use the person's prints folder so they can open it in Bambu Studio for review." },
-                output_name: { type: "string", description: "File name for the sliced 3MF (default: <input>_sliced.3mf)." }
+                output_name: { type: "string", description: "File name for the sliced 3MF (default: <input>_sliced.3mf)." },
+                extra_stl_paths: { type: "array", items: { type: "string" }, description: "More STL files to put on the same plate. The slicer arranges them (arrange defaults to true) and writes a real Bambu Studio project, so plates never need hand-built 3MFs. Bake each part's print orientation into its STL." },
+                supports: { type: "string", enum: ["none", "normal", "tree"], description: "Turn supports off, or on as normal or tree supports (overrides the process profile)." },
+                supports_build_plate_only: { type: "boolean", description: "Only grow supports from the build plate, never from the part." },
+                extruder: { type: "string", description: "Dual-nozzle printers (H2D/H2C): which nozzle prints, left/right or 1/2. Default: the nozzle that the selected AMS feeds, else right." },
+                filament_map: { type: "string", description: "Dual-nozzle printers: explicit extruder per filament, e.g. '2' or '1,2' (1 = left, 2 = right). Sent as --filament-map-mode Manual --filament-map." },
+                nozzle_volume_type: { type: "string", enum: ["standard", "high_flow"], description: "Flow type of the nozzle to slice for. Checked against the printer's installed nozzles (including the H2C rack)." },
+                auto_rotate: { type: "boolean", description: "H2 printers: turn a single STL a quarter turn when its long side is too long for the band both nozzles reach (default true)." }
               },
               required: ["stl_path", "bambu_model"]
             }
@@ -2006,6 +2138,19 @@ class BambuPrinterMCPServer {
             result = await this.bambu.getStatus(host, bambuSerial, bambuToken);
             break;
 
+          case "get_nozzles": {
+            if (!bambuSerial || !bambuToken) throw new Error("Bambu serial number and access token are required for get_nozzles.");
+            const nozzleStatus: any = await this.bambu.getStatus(host, bambuSerial, bambuToken);
+            const nozzles = parseNozzleInventory(nozzleStatus?.raw ?? nozzleStatus);
+            result = {
+              nozzles,
+              mounted: nozzles.filter((n) => n.location === "extruder" && n.present),
+              rack: nozzles.filter((n) => n.location === "rack" && n.present),
+              note: nozzles.length === 0 ? "The printer did not report nozzle details (older models only report one nozzle_diameter)." : undefined,
+            };
+            break;
+          }
+
           case "get_printer_filaments": {
             const requestedModel = (String(args?.bambu_model ?? DEFAULT_BAMBU_MODEL ?? "")).trim().toLowerCase();
             const normalizedModel = requestedModel ? validateBambuModel(requestedModel) : undefined;
@@ -2336,6 +2481,8 @@ class BambuPrinterMCPServer {
             if (args?.slice_plate !== undefined) sliceBambuOptions.slicePlate = Number(args.slice_plate);
             if (args?.output_dir) sliceBambuOptions.outputDir = String(args.output_dir);
             if (args?.output_name) sliceBambuOptions.outputName = String(args.output_name);
+            let liveExtruder: 1 | 2 | null = null;
+            let liveFilamentType: string | null = null;
             const usePrinterFilaments =
               args?.use_printer_filaments !== undefined ? Boolean(args.use_printer_filaments) : true;
             if (
@@ -2355,12 +2502,15 @@ class BambuPrinterMCPServer {
                 );
                 if (liveFilaments.recommended?.load_filaments) {
                   sliceBambuOptions.loadFilaments = liveFilaments.recommended.load_filaments;
+                  liveExtruder = liveFilaments.recommended.extruder ?? null;
+                  liveFilamentType = liveFilaments.recommended.tray_type ?? null;
                 }
               } catch (filamentError) {
                 console.warn("Could not resolve live printer filaments for slicing:", filamentError);
               }
             }
 
+            const sliceNotes = await this.applySliceExtras(args, sliceModel, nozzleDiam, sliceBambuOptions, liveExtruder, liveFilamentType, { host, serial: bambuSerial, token: bambuToken });
             result = await this.stlManipulator.sliceSTL(
               String(args.stl_path), slicerType, slicerPath,
               activeSlicerProfile,
@@ -2368,6 +2518,7 @@ class BambuPrinterMCPServer {
               printerPreset,
               sliceBambuOptions
             );
+            if (sliceNotes.length > 0) result = { sliced_file: result, notes: sliceNotes };
             break;
           }
 
@@ -2427,6 +2578,8 @@ class BambuPrinterMCPServer {
             if (args?.slice_plate !== undefined) sliceBambuOptions.slicePlate = Number(args.slice_plate);
             if (args?.output_dir) sliceBambuOptions.outputDir = String(args.output_dir);
             if (args?.output_name) sliceBambuOptions.outputName = String(args.output_name);
+            let liveExtruder: 1 | 2 | null = null;
+            let liveFilamentType: string | null = null;
             const usePrinterFilaments =
               args?.use_printer_filaments !== undefined ? Boolean(args.use_printer_filaments) : true;
             if (
@@ -2446,12 +2599,15 @@ class BambuPrinterMCPServer {
                 );
                 if (liveFilaments.recommended?.load_filaments) {
                   sliceBambuOptions.loadFilaments = liveFilaments.recommended.load_filaments;
+                  liveExtruder = liveFilaments.recommended.extruder ?? null;
+                  liveFilamentType = liveFilaments.recommended.tray_type ?? null;
                 }
               } catch (filamentError) {
                 console.warn("Could not resolve live printer filaments for slicing:", filamentError);
               }
             }
 
+            const sliceNotes = await this.applySliceExtras(args, sliceModel, nozzleDiam, sliceBambuOptions, liveExtruder, liveFilamentType, { host, serial: bambuSerial, token: bambuToken });
             result = await this.stlManipulator.sliceSTL(
               String(args.stl_path), slicerType, slicerPath,
               activeSlicerProfile,
@@ -2459,6 +2615,7 @@ class BambuPrinterMCPServer {
               printerPreset,
               sliceBambuOptions
             );
+            if (sliceNotes.length > 0) result = { sliced_file: result, notes: sliceNotes };
             break;
           }
 

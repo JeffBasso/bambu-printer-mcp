@@ -3,6 +3,21 @@
 ## Unreleased
 
 ### Fixed
+- **H2C/H2D slicing no longer fails with -66 ("Some filaments cannot be mapped to correct extruders").** `slice_stl` and `slice_with_template` now send `--filament-map-mode Manual --filament-map …` on dual-nozzle printers, mapping each filament to the nozzle its AMS feeds (decoded from the AMS `info` bits like ha-bambulab: 0 = right, 1 = left), else the right nozzle. Override with the new `extruder` or `filament_map` params. Inventory trays and the recommended tray now carry `extruder`.
+- **Profile flattening is on by default for BambuStudio.** The CLI doesn't resolve `inherits`, so leaf JSONs lost machine and extruder data. Set `BAMBU_CLI_FLATTEN=false` to opt out.
+- **Long parts on H2 beds are turned to fit.** A single STL longer than the 300 mm band both nozzles reach is rotated 90° (`auto_rotate`, default on) so it runs front to back.
+- Slicer failures with return code -6 (unparsable, hand-built 3MF) or -66 now include a hint on how to fix them.
+
+### Added
+- **Multi-part plates from STLs:** `extra_stl_paths` puts more STLs on the same plate; the slicer arranges them and writes a real Bambu Studio project, so plates never need hand-built 3MFs.
+- **`supports` (none / normal / tree) and `supports_build_plate_only`** on the slice tools. They patch a temp copy of the process profile (`enable_support`, `support_type`, `support_on_build_plate_only`).
+- **`get_nozzles` tool** and nozzle choice: lists mounted and rack nozzles (diameter, standard/high-flow, material, wear, last filament). `nozzle_volume_type` (standard / high_flow) is sent as `--nozzle-volume-type`, and the requested nozzle is checked against what's installed, with warnings for rack swaps and abrasive filament on a non-hardened nozzle.
+- `skills/bambu-print-prep`: plates are built from STLs by the slicer only, plus a nozzle-and-extruder step.
+- Tests for AMS side decoding, filament maps, auto-rotate, support overrides, nozzle inventory and failure hints.
+
+## [1.1.2] – 2026-12-27
+
+### Fixed
 - **Slicing and profile lookup work on Windows and Linux, not just macOS.** Profile folders were hard-coded to `/Applications/BambuStudio.app/...`, so on Windows the CLI got no printer/process/filament presets and quit silently, and `get_printer_filaments` reported every tray as `unresolved`. A new `src/slicer/profile-paths.ts` resolves the `profiles` folder from `BAMBU_PROFILES_ROOT`, then from `SLICER_PATH` (`resources\profiles` next to `bambu-studio.exe`, `Contents/Resources/profiles` in a macOS `.app`, `<prefix>/resources/profiles` on Linux), then from standard installs per OS (Program Files, `/Applications`, `/opt`, `/usr/share`, `~/.local/share`, Flatpak), Orca first when `SLICER_TYPE=orcaslicer`. The default slicer path is also chosen per OS.
 - **Slicer failures are loud.** A failed slice now reports the exit code, Bambu Studio's `result.json` return code and message, the profile folders searched, the last lines of stderr/stdout and the exact command. A stale output file or `result.json` is removed first, so a failed run can't look like success.
 - **stdout stays clean in stdio mode.** `console.log` output from slicing code went to stdout and could corrupt the MCP stream; all console output now goes to stderr.

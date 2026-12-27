@@ -9,6 +9,7 @@ import { EventEmitter } from 'events';
 import * as crypto from 'crypto';
 import { execFile } from 'child_process';
 import { flattenForCli, detectProfilesRoot } from '../slicer/profile-flatten.js';
+import { supportOverrides, slicerReturnCodeHint } from '../slicer/extruder-map.js';
 import { findVendorRoots, profilesRootCandidates } from '../slicer/profile-paths.js';
 const readFileAsync = promisify(fs.readFile);
 const writeFileAsync = promisify(fs.writeFile);
@@ -248,14 +249,15 @@ export class STLManipulator extends EventEmitter {
      * and #9968). Our flattener (src/slicer/profile-flatten.ts) reproduces
      * what the GUI does at slice time so the CLI accepts the configs.
      *
-     * Opt-in via `BAMBU_CLI_FLATTEN=true`. When the env var is unset or
-     * not "true"/"1", returns the bundle unchanged so behavior is
-     * backward-compatible. When enabled, only BBL-shipped leaves get
-     * flattened; user-provided custom configs pass through untouched.
+     * On by default (set `BAMBU_CLI_FLATTEN=false` to disable). Only
+     * BBL-shipped leaves get flattened; user-provided custom configs pass
+     * through untouched.
      */
     async maybeFlattenBundle(bundle, bambuOptions) {
-        const flag = process.env.BAMBU_CLI_FLATTEN;
-        if (flag !== 'true' && flag !== '1')
+        // On by default: the CLI does not resolve `inherits`, so unflattened
+        // BBL leaves lose machine/extruder data. Opt out with BAMBU_CLI_FLATTEN=false.
+        const flag = (process.env.BAMBU_CLI_FLATTEN ?? '').trim().toLowerCase();
+        if (flag === 'false' || flag === '0' || flag === 'off')
             return bundle;
         if (!bundle.settingsArg)
             return bundle;
@@ -297,6 +299,34 @@ export class STLManipulator extends EventEmitter {
             console.error(`[cli-flatten] failed, falling back to unflattened bundle: ${err?.message ?? err}`);
             return bundle;
         }
+    }
+    /**
+     * Patch the process JSON in the settings bundle (supports on/off/type).
+     * Writes a temp copy so shipped profiles are never modified.
+     */
+    applyProcessOverrides(bundle, bambuOptions) {
+        if (!bambuOptions?.supports && bambuOptions?.supportsBuildPlateOnly === undefined)
+            return bundle;
+        if (!bundle.settingsArg) {
+            throw new Error('supports was set but no process profile is loaded, so it cannot be applied.');
+        }
+        const parts = bundle.settingsArg.split(';').filter(Boolean);
+        if (parts.length < 2) {
+            throw new Error('supports was set but the settings bundle has no process profile.');
+        }
+        const processPath = parts[1];
+        const data = JSON.parse(fs.readFileSync(processPath, 'utf8'));
+        const overrides = supportOverrides(bambuOptions.supports ?? 'tree', bambuOptions.supportsBuildPlateOnly);
+        if (!bambuOptions.supports) {
+            // Only build-plate-only was given: leave the profile's support on/off and type alone.
+            delete overrides.enable_support;
+            delete overrides.support_type;
+        }
+        Object.assign(data, overrides);
+        const outPath = path.join(this.tempDir, `process_override_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.json`);
+        fs.writeFileSync(outPath, JSON.stringify(data, null, 4));
+        parts[1] = outPath;
+        return { ...bundle, settingsArg: parts.join(';') };
     }
     resolveBambuStudioBedType(bedType) {
         if (!bedType)
@@ -1043,6 +1073,9 @@ export class STLManipulator extends EventEmitter {
         if (result) {
             const msg = result.error_string || result.message || result.error || '';
             parts.push(`result.json: return_code=${result.return_code ?? '?'}${msg ? `, "${msg}"` : ''}.`);
+            const hint = slicerReturnCodeHint(result.return_code);
+            if (hint)
+                parts.push(hint);
         }
         if (info.profileWarning)
             parts.push(info.profileWarning);
@@ -1143,9 +1176,10 @@ export class STLManipulator extends EventEmitter {
                         const rawBundle = this.resolveBambuLikeSettingsBundle(outputBase, slicerType, slicerProfile, printerPreset, bambuOptions);
                         // Opt-in flatten step: walks the BBL `inherits` chain so the
                         // CLI accepts what we hand it. See maybeFlattenBundle docstring.
-                        const settingsBundle = slicerType === 'bambustudio'
+                        const flattenedBundle = slicerType === 'bambustudio'
                             ? await this.maybeFlattenBundle(rawBundle, bambuOptions)
                             : rawBundle;
+                        const settingsBundle = this.applyProcessOverrides(flattenedBundle, bambuOptions);
                         args = [
                             '--slice', String(bambuOptions?.slicePlate ?? 0),
                             '--outputdir', outputDir,
@@ -1193,7 +1227,18 @@ export class STLManipulator extends EventEmitter {
                         }
                         if (bambuOptions?.loadFilamentIds)
                             args.push('--load-filament-ids', bambuOptions.loadFilamentIds);
+                        if (bambuOptions?.nozzleVolumeType)
+                            args.push('--nozzle-volume-type', bambuOptions.nozzleVolumeType);
+                        if (bambuOptions?.filamentMap) {
+                            args.push('--filament-map-mode', bambuOptions.filamentMapMode || 'Manual');
+                            args.push('--filament-map', bambuOptions.filamentMap);
+                        }
                         args.push(stlFilePath);
+                        for (const extra of bambuOptions?.extraInputs ?? []) {
+                            if (!fs.existsSync(extra))
+                                throw new Error(`Extra input not found: ${extra}`);
+                            args.push(extra);
+                        }
                         // Override outputFilePath for bambustudio since it produces 3MF, not gcode
                         outputFilePath = bambuOutputPath;
                     }

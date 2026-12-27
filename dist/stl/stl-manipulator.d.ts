@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { EventEmitter } from 'events';
+import { type SupportMode } from '../slicer/extruder-map.js';
 export type ProgressCallback = (progress: number, message?: string) => void;
 export type OperationResult = {
     success: boolean;
@@ -44,6 +45,12 @@ export interface BambuSliceOptions {
     minSave?: boolean;
     skipModifiedGcodes?: boolean;
     slicePlate?: number;
+    extraInputs?: string[];
+    filamentMap?: string;
+    filamentMapMode?: string;
+    supports?: SupportMode;
+    supportsBuildPlateOnly?: boolean;
+    nozzleVolumeType?: string;
 }
 export declare class STLManipulator extends EventEmitter {
     private tempDir;
@@ -73,12 +80,22 @@ export declare class STLManipulator extends EventEmitter {
      * and #9968). Our flattener (src/slicer/profile-flatten.ts) reproduces
      * what the GUI does at slice time so the CLI accepts the configs.
      *
-     * Opt-in via `BAMBU_CLI_FLATTEN=true`. When the env var is unset or
-     * not "true"/"1", returns the bundle unchanged so behavior is
-     * backward-compatible. When enabled, only BBL-shipped leaves get
-     * flattened; user-provided custom configs pass through untouched.
+     * On by default (set `BAMBU_CLI_FLATTEN=false` to disable). Only
+     * BBL-shipped leaves get flattened; user-provided custom configs pass
+     * through untouched.
      */
     private maybeFlattenBundle;
+    /**
+     * Patch the process JSON in the settings bundle (supports on/off/type).
+     * Writes a temp copy so shipped profiles are never modified.
+     */
+    applyProcessOverrides(bundle: {
+        settingsArg?: string;
+        filamentPaths: string[];
+    }, bambuOptions?: BambuSliceOptions): {
+        settingsArg?: string;
+        filamentPaths: string[];
+    };
     private resolveBambuStudioBedType;
     /** Read a profile JSON's top-level `name` field, or null if unreadable. */
     private readLeafName;
